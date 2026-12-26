@@ -13,9 +13,10 @@ cargo build \
 WASM_BIN="$WEB_DIR/target/wasm32-wasip2/release/vineyard_web.wasm"
 
 if command -v solid >/dev/null 2>&1; then
-  echo "Packaging vineyard-web.solid..."
+  echo "Packaging vineyard-web.solid and multi-VFS bundle..."
   solid build "$WASM_BIN" -o "$WEB_DIR/vineyard-web.solid" --name vineyard-web
-  solid inspect "$WEB_DIR/vineyard-web.solid"
+  (cd "$WEB_DIR" && solid build solid.toml -o vineyard-web-bundle.solid)
+  solid inspect "$WEB_DIR/vineyard-web-bundle.solid"
 fi
 
 ls -lh "$WASM_BIN"

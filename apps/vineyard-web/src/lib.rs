@@ -87,10 +87,7 @@ fn serve_public_file(response_out: ResponseOutparam, rel_name: &str, content_typ
 
     let headers = Fields::new();
     let _ = headers.set(&"content-type".to_string(), &[content_type.as_bytes().to_vec()]);
-    let _ = headers.set(
-        &"cache-control".to_string(),
-        &[b"public, max-age=300".to_vec()],
-    );
+    let _ = headers.set(&"cache-control".to_string(), &[b"no-cache".to_vec()]);
     let _ = headers.set(
         &"referrer-policy".to_string(),
         &[b"no-referrer".to_vec()],
@@ -120,21 +117,23 @@ fn send_empty(response_out: ResponseOutparam, status: u16) {
 }
 
 fn send_bytes(response_out: ResponseOutparam, status: u16, headers: Fields, body: &[u8]) {
+    let _ = headers.set(
+        &"content-length".to_string(),
+        &[body.len().to_string().into_bytes()],
+    );
     let resp = OutgoingResponse::new(headers);
     let _ = resp.set_status_code(status);
     let out_body = resp.body().expect("response body");
     ResponseOutparam::set(response_out, Ok(resp));
     if !body.is_empty() {
-        let stream = out_body.write().expect("write stream");
-        let mut offset = 0usize;
-        while offset < body.len() {
-            let chunk = &body[offset..(offset + 16_384).min(body.len())];
-            if stream.blocking_write_and_flush(chunk).is_err() {
-                break;
+        if let Ok(stream) = out_body.write() {
+            for chunk in body.chunks(4096) {
+                if stream.blocking_write_and_flush(chunk).is_err() {
+                    break;
+                }
             }
-            offset += chunk.len();
+            drop(stream);
         }
-        drop(stream);
     }
     let _ = OutgoingBody::finish(out_body, None);
 }
