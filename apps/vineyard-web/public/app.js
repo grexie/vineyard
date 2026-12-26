@@ -717,6 +717,7 @@ async function executeSearch(query) {
       const ws = await ensureClientWebSocket();
       const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       let streamedCount = 0;
+      const streamedByUrl = new Map();
 
       const completion = await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
@@ -727,6 +728,8 @@ async function executeSearch(query) {
           timeout,
           onResult: (result) => {
             streamedCount += 1;
+            const key = result.final_url || result.url;
+            if (key) streamedByUrl.set(key, result);
             appendResultItem(result);
             showStatus(
               isDomainCrawl
@@ -749,13 +752,28 @@ async function executeSearch(query) {
       });
 
       const finalResponse = completion.response || {};
-      // Reconcile against the authoritative complete score-sorted results array in
-      // `search_complete` so zero results are ever missing and combined DHT + all enabled
-      // providers appear in exact descending composite score order.
+      // Reconcile against either full results (if returned) or authoritative `ordered_urls`
+      // from `search_complete` so zero results are missing and ordering is strictly by score.
       if (Array.isArray(finalResponse.results) && finalResponse.results.length > 0) {
         resultsList.innerHTML = "";
         streamedCount = 0;
         for (const r of finalResponse.results) {
+          appendResultItem(r);
+          streamedCount += 1;
+        }
+      } else if (Array.isArray(completion.ordered_urls) && completion.ordered_urls.length > 0 && streamedByUrl.size > 0) {
+        const ordered = [];
+        for (const u of completion.ordered_urls) {
+          const item = streamedByUrl.get(u);
+          if (item) {
+            ordered.push(item);
+            streamedByUrl.delete(u);
+          }
+        }
+        for (const leftover of streamedByUrl.values()) ordered.push(leftover);
+        resultsList.innerHTML = "";
+        streamedCount = 0;
+        for (const r of ordered) {
           appendResultItem(r);
           streamedCount += 1;
         }

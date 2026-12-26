@@ -845,12 +845,13 @@ async fn run_ws_session(
                                         Ok(mut resp) => {
                                             let count = fwd.await.unwrap_or(resp.results.len());
                                             // Share compact public DHT records (NEVER the query!)
-                                            // for verified public pages published to the DHT
+                                            // for verified public pages published to the DHT (bounded so
+                                            // `search_complete` stays lean for Wasm fuel limits).
                                             let dht_sync: Vec<Value> = if resp.privacy_class.allows_dht_publish() {
                                                 resp.results
                                                     .iter()
                                                     .filter(|r| r.published_to_dht)
-                                                    .take(12)
+                                                    .take(6)
                                                     .map(|r| {
                                                         let terms: Vec<String> = vineyard::core::extract_terms(
                                                             &format!("{} {}", r.title, r.excerpt),
@@ -859,6 +860,10 @@ async fn run_ws_session(
                                                         .into_iter()
                                                         .map(|(t, _)| t)
                                                         .collect();
+                                                        let small_fav = r
+                                                            .favicon_data_uri
+                                                            .as_deref()
+                                                            .filter(|s| s.len() <= 8 * 1024);
                                                         json!({
                                                             "url": r.final_url,
                                                             "title": r.title,
@@ -867,24 +872,31 @@ async fn run_ws_session(
                                                             "language": r.language,
                                                             "terms": terms,
                                                             "indexed_at": r.indexed_at,
-                                                            "favicon_data_uri": r.favicon_data_uri,
+                                                            "favicon_data_uri": small_fav,
                                                         })
                                                     })
                                                     .collect()
                                             } else {
                                                 Vec::new()
                                             };
-                                            // Always include the complete final score-sorted results in
-                                            // `search_complete` so zero results can ever be missing from
-                                            // the WebSocket (browser or MCP)!
-                                            if mcp_mode {
-                                                cap_results_for_rpc(&mut resp.results);
-                                            } else {
-                                                for r in &mut resp.results {
-                                                    truncate_string_chars(&mut r.body_text, 24_000);
-                                                }
-                                            }
                                             let total_results = resp.results.len();
+                                            let ordered_urls: Vec<String> = resp
+                                                .results
+                                                .iter()
+                                                .map(|r| r.final_url.clone())
+                                                .collect();
+                                            // Keep `search_complete` strictly under Wasm fuel/memory limits:
+                                            // - For MCP (`mcp_mode=true`): include the complete merged, score-sorted
+                                            //   `results` array capped to ~48 KiB total (favicons already stripped).
+                                            // - For Browser (`mcp_mode=false`): every result with full `body_text`
+                                            //   and favicon was already streamed in `search_result` frames above, so
+                                            //   send `ordered_urls` + `total_results` (avoiding a ~300 KiB duplicate frame!).
+                                            let complete_results = if mcp_mode {
+                                                cap_results_for_rpc(&mut resp.results);
+                                                resp.results
+                                            } else {
+                                                Vec::new()
+                                            };
                                             let done_frame = json!({
                                                 "type": "search_complete",
                                                 "req_id": req_id,
@@ -892,6 +904,7 @@ async fn run_ws_session(
                                                 "reply_key": reply_key,
                                                 "ok": true,
                                                 "total_results": total_results,
+                                                "ordered_urls": ordered_urls,
                                                 "dht_stats": n.dht_stats(),
                                                 "dht_sync": dht_sync,
                                                 "response": {
@@ -903,7 +916,7 @@ async fn run_ws_session(
                                                     "used_providers": resp.used_providers,
                                                     "dht_candidate_count": resp.dht_candidate_count,
                                                     "published_count": resp.published_count,
-                                                    "results": resp.results,
+                                                    "results": complete_results,
                                                 }
                                             });
                                             eprintln!(
@@ -1204,7 +1217,7 @@ fn cap_results_for_rpc(results: &mut [vineyard::core::VerifiedResult]) {
     if results.is_empty() {
         return;
     }
-    let max_chars = (64_000 / results.len()).min(12_000);
+    let max_chars = (48_000 / results.len()).min(10_000);
     for r in results.iter_mut() {
         truncate_string_chars(&mut r.body_text, max_chars);
         r.favicon_data_uri = None;

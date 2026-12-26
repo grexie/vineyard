@@ -1244,14 +1244,15 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                                 }
                             }
                         }
-                        let mut out = msg.clone();
+                        let reply_conn_owned = reply_conn.to_string();
+                        let mut out = msg;
                         normalize_result_sources_in_frame(&mut out);
                         if let Some(obj) = out.as_object_mut() {
                             obj.remove("reply_conn");
                             obj.remove("reply_key");
                             obj.remove("dht_sync");
                         }
-                        send_ws_reply(response_out, 200, &out, None, None, Some(reply_conn));
+                        send_ws_reply(response_out, 200, &out, None, None, Some(&reply_conn_owned));
                     }
 
                     // 5. Delayed MCP `rpc_reply` from private `vineyardd` (when >1.8s fast-path returned 202)
