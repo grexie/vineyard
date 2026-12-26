@@ -30,7 +30,7 @@ use wasi::http::types::{
 
 const DB_TABLE: &str = "vineyard_web";
 const SESSION_COOKIE: &str = "vineyard_session";
-const MAX_BODY_BYTES: usize = 384 * 1024;
+const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Stay signed in until explicit Sign Out (1-year sliding TTL).
 const SESSION_TTL_MS: u64 = 365 * 24 * 3600 * 1000;
 const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
@@ -55,6 +55,8 @@ struct LinkedNode {
     auth_method: String,
     #[serde(default = "default_direct_kind")]
     kind: String, // "direct" | "outbound"
+    #[serde(default)]
+    online: bool,
     #[serde(default)]
     last_seen_ms: u64,
     #[serde(default)]
@@ -83,7 +85,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
     fn handle(request: IncomingRequest, response_out: ResponseOutparam) {
         let method = request.method();
         let raw_path = request.path_with_query().unwrap_or_else(|| "/".to_string());
-        let (path, _query) = match raw_path.split_once('?') {
+        let (path, query_str) = match raw_path.split_once('?') {
             Some((p, q)) => (p, q),
             None => (raw_path.as_str(), ""),
         };
@@ -565,11 +567,10 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     send_error(response_out, 401, "passkey sign-in required");
                     return;
                 };
-                let now = now_ms();
                 let nodes: Vec<Value> = load_user_nodes(&sess.user_id)
                     .into_iter()
                     .map(|n| {
-                        let online = n.kind == "outbound" && now.saturating_sub(n.last_seen_ms) < 65_000;
+                        let online = n.kind == "outbound" && n.online;
                         json!({
                             "id": n.id,
                             "label": n.label,
@@ -617,6 +618,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     url,
                     auth_method: req.auth_method,
                     kind: "direct".into(),
+                    online: false,
                     last_seen_ms: 0,
                     dht_stats: None,
                     providers: Vec::new(),
@@ -631,109 +633,6 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     },
                 );
                 send_json(response_out, 200, &json!({ "node": node }), None);
-            }
-
-            // Enqueue an ephemeral search job for an outbound-linked private `vineyardd`
-            (Method::Post, p) if p.starts_with("/v1/nodes/") && p.ends_with("/search") => {
-                let Some(sess) = session else {
-                    send_error(response_out, 401, "passkey sign-in required");
-                    return;
-                };
-                let node_id = p
-                    .trim_start_matches("/v1/nodes/")
-                    .trim_end_matches("/search");
-                let Some(node_item) = db::get_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("nodes:{}", sess.user_id),
-                        sk: Some(node_id.to_string()),
-                    },
-                    true,
-                )
-                .ok()
-                .flatten() else {
-                    send_error(response_out, 404, "linked node not found");
-                    return;
-                };
-                let Ok(node) = serde_json::from_str::<LinkedNode>(&node_item.attributes_json) else {
-                    send_error(response_out, 500, "corrupt node record");
-                    return;
-                };
-                if node.kind != "outbound" {
-                    send_error(response_out, 400, "node is not an outbound-linked relay node");
-                    return;
-                }
-                if now_ms().saturating_sub(node.last_seen_ms) > 65_000 {
-                    send_error(response_out, 503, "linked vineyardd node is currently offline");
-                    return;
-                }
-                let Ok(payload_val) = serde_json::from_slice::<Value>(&body) else {
-                    send_error(response_out, 400, "invalid search JSON");
-                    return;
-                };
-
-                let job_id = format!("job_{}", random_b64url(16));
-                let job_doc = json!({
-                    "job_id": job_id,
-                    "node_id": node_id,
-                    "user_id": sess.user_id,
-                    "op": "search",
-                    "status": "pending",
-                    "payload": payload_val,
-                    "created_ms": now_ms(),
-                });
-                let _ = db::put_item(
-                    DB_TABLE,
-                    &Item {
-                        pk: format!("jobs:{node_id}"),
-                        sk: Some(job_id.clone()),
-                        attributes_json: job_doc.to_string(),
-                    },
-                );
-                send_json(response_out, 200, &json!({ "job_id": job_id, "status": "pending" }), None);
-            }
-
-            // Poll & atomically delete completed ephemeral job (ZERO search history retained!)
-            (Method::Get, p) if p.starts_with("/v1/nodes/") && p.contains("/jobs/") => {
-                let Some(sess) = session else {
-                    send_error(response_out, 401, "passkey sign-in required");
-                    return;
-                };
-                let rest = p.trim_start_matches("/v1/nodes/");
-                let Some((node_id, job_id)) = rest.split_once("/jobs/") else {
-                    send_error(response_out, 400, "invalid job path");
-                    return;
-                };
-                let Some(item) = db::get_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("jobs:{node_id}"),
-                        sk: Some(job_id.to_string()),
-                    },
-                    true,
-                )
-                .ok()
-                .flatten() else {
-                    send_error(response_out, 404, "job not found or already consumed");
-                    return;
-                };
-                let val: Value = serde_json::from_str(&item.attributes_json).unwrap_or(Value::Null);
-                if val["user_id"].as_str() != Some(sess.user_id.as_str()) {
-                    send_error(response_out, 403, "forbidden");
-                    return;
-                }
-                let status = val["status"].as_str().unwrap_or("pending");
-                if status == "done" || status == "error" {
-                    // Delete immediately on read so zero search queries or results persist in solid:db!
-                    let _ = db::delete_item(
-                        DB_TABLE,
-                        &KeyValue {
-                            pk: format!("jobs:{node_id}"),
-                            sk: Some(job_id.to_string()),
-                        },
-                    );
-                }
-                send_json(response_out, 200, &val, None);
             }
 
             (Method::Delete, p) if p.starts_with("/v1/nodes/") => {
@@ -756,237 +655,329 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                 send_json(response_out, 200, &json!({ "ok": true }), None);
             }
 
-            // --- Outbound Relay Endpoints for Private Self-Hosted `vineyardd --connect` ---
-            (Method::Post, "/v1/relay/register") => {
-                #[derive(Deserialize)]
-                struct Req {
-                    name: String,
-                    credential_id: String,
-                    public_key_hex: String,
-                    #[serde(default)]
-                    dht_stats: Option<Value>,
-                    #[serde(default)]
-                    providers: Vec<Value>,
+            // --- Solid Hosted Lambda-Model WebSockets (ZERO polling, ZERO idle fuel/RCU!) ---
+            (Method::Post, "/_solid/ws/connect") => {
+                let conn_id = query_param(query_str, "connection_id").unwrap_or_default();
+                let ws_path = percent_decode(&query_param(query_str, "path").unwrap_or_default());
+                if ws_path.starts_with("/ws/client") {
+                    // Authenticate browser immediately if cookie/bearer is present on upgrade
+                    if let Some(sess) = session {
+                        let key = format!("client:{}:{conn_id}", sess.user_id);
+                        send_ws_reply(
+                            response_out,
+                            200,
+                            &json!({ "type": "client_ready", "user_id": sess.user_id, "conn_id": conn_id }),
+                            Some(&key),
+                            None,
+                            None,
+                        );
+                    } else {
+                        // Allow upgrade; browser will send `client_auth` frame with Bearer token
+                        send_ws_reply(
+                            response_out,
+                            200,
+                            &json!({ "type": "auth_required", "conn_id": conn_id }),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                } else if ws_path.starts_with("/ws/node") {
+                    // Node authenticates via its first `node_register` WebSocket frame
+                    send_ws_reply(
+                        response_out,
+                        200,
+                        &json!({ "type": "node_hello", "conn_id": conn_id }),
+                        None,
+                        None,
+                        None,
+                    );
+                } else {
+                    send_error(response_out, 403, "unsupported websocket path");
                 }
-                let Ok(req) = serde_json::from_slice::<Req>(&body) else {
-                    send_error(response_out, 400, "invalid relay register JSON");
-                    return;
-                };
-                let Some(cred_item) = db::get_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("cred:{}", req.credential_id.trim()),
-                        sk: Some("meta".into()),
-                    },
-                    true,
-                )
-                .ok()
-                .flatten() else {
-                    send_error(response_out, 401, "unknown passkey credential_id");
-                    return;
-                };
-                let cv: Value = serde_json::from_str(&cred_item.attributes_json).unwrap_or(Value::Null);
-                let expected_pk = cv["public_key_hex"].as_str().unwrap_or("");
-                if expected_pk.is_empty() || !constant_time_eq(expected_pk.as_bytes(), req.public_key_hex.trim().as_bytes()) {
-                    send_error(response_out, 401, "passkey public key mismatch");
-                    return;
-                }
-                let user_id = cv["user_id"].as_str().unwrap_or("").to_string();
-                let slug: String = req
-                    .name
-                    .trim()
-                    .to_ascii_lowercase()
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                    .take(32)
-                    .collect();
-                let slug = if slug.is_empty() { "node".to_string() } else { slug };
-                let node_id = format!("relay_{slug}");
-                let relay_token = format!("vyr_{}", random_b64url(32));
-                let token_hash = sha256_hex(relay_token.as_bytes());
-                let now = now_ms();
-
-                let node = LinkedNode {
-                    id: node_id.clone(),
-                    label: req.name.trim().chars().take(64).collect(),
-                    url: format!("relay://{slug}"),
-                    auth_method: "passkey".into(),
-                    kind: "outbound".into(),
-                    last_seen_ms: now,
-                    dht_stats: req.dht_stats,
-                    providers: req.providers,
-                    created_ms: now,
-                };
-                let _ = db::put_item(
-                    DB_TABLE,
-                    &Item {
-                        pk: format!("nodes:{user_id}"),
-                        sk: Some(node_id.clone()),
-                        attributes_json: serde_json::to_string(&node).unwrap_or_default(),
-                    },
-                );
-                let _ = db::put_item(
-                    DB_TABLE,
-                    &Item {
-                        pk: format!("relaytok:{token_hash}"),
-                        sk: Some("active".into()),
-                        attributes_json: json!({
-                            "user_id": user_id,
-                            "node_id": node_id,
-                            "created_ms": now,
-                        })
-                        .to_string(),
-                    },
-                );
-                send_json(
-                    response_out,
-                    200,
-                    &json!({
-                        "ok": true,
-                        "node_id": node_id,
-                        "relay_token": relay_token,
-                    }),
-                    None,
-                );
             }
 
-            (Method::Post, "/v1/relay/heartbeat") => {
-                let Some((user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
-                    send_error(response_out, 401, "invalid relay token");
+            (Method::Post, "/_solid/ws/message") => {
+                let conn_id = query_param(query_str, "connection_id").unwrap_or_default();
+                let cur_key = query_param(query_str, "key").map(|k| percent_decode(&k));
+                let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                    send_ws_reply(
+                        response_out,
+                        200,
+                        &json!({ "type": "error", "error": "invalid JSON frame" }),
+                        None,
+                        None,
+                        None,
+                    );
                     return;
                 };
-                #[derive(Deserialize, Default)]
-                struct Req {
-                    dht_stats: Option<Value>,
-                    #[serde(default)]
-                    providers: Vec<Value>,
-                }
-                let req = serde_json::from_slice::<Req>(&body).unwrap_or_default();
-                if let Ok(Some(item)) = db::get_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("nodes:{user_id}"),
-                        sk: Some(node_id.clone()),
-                    },
-                    true,
-                ) {
-                    if let Ok(mut node) = serde_json::from_str::<LinkedNode>(&item.attributes_json) {
-                        node.last_seen_ms = now_ms();
-                        if req.dht_stats.is_some() {
-                            node.dht_stats = req.dht_stats;
+                let msg_type = msg["type"].as_str().unwrap_or("");
+
+                match msg_type {
+                    // 1. Browser authenticates its WebSocket with its Passkey session token
+                    "client_auth" => {
+                        let tok = msg["token"].as_str().unwrap_or("");
+                        let auth_str = format!("Bearer {tok}");
+                        if let Some(sess) = load_session(None, Some(&auth_str)) {
+                            let key = format!("client:{}:{conn_id}", sess.user_id);
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "client_ready", "user_id": sess.user_id, "conn_id": conn_id }),
+                                Some(&key),
+                                None,
+                                None,
+                            );
+                        } else {
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "auth_error", "error": "invalid or expired session token" }),
+                                None,
+                                None,
+                                None,
+                            );
                         }
-                        node.providers = req.providers;
+                    }
+
+                    // 2. Private `vineyardd --connect` registers outbound over WSS using Passkey
+                    "node_register" => {
+                        let cred_id = msg["credential_id"].as_str().unwrap_or("").trim();
+                        let pub_hex = msg["public_key_hex"].as_str().unwrap_or("").trim();
+                        let raw_name = msg["name"].as_str().unwrap_or("vineyard-node").trim();
+
+                        let Some(cred_item) = db::get_item(
+                            DB_TABLE,
+                            &KeyValue {
+                                pk: format!("cred:{cred_id}"),
+                                sk: Some("meta".into()),
+                            },
+                            true,
+                        )
+                        .ok()
+                        .flatten() else {
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "node_error", "error": "unknown passkey credential_id" }),
+                                None,
+                                None,
+                                None,
+                            );
+                            return;
+                        };
+                        let cv: Value =
+                            serde_json::from_str(&cred_item.attributes_json).unwrap_or(Value::Null);
+                        let expected_pk = cv["public_key_hex"].as_str().unwrap_or("");
+                        if expected_pk.is_empty()
+                            || !constant_time_eq(expected_pk.as_bytes(), pub_hex.as_bytes())
+                        {
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "node_error", "error": "passkey public key mismatch" }),
+                                None,
+                                None,
+                                None,
+                            );
+                            return;
+                        }
+                        let user_id = cv["user_id"].as_str().unwrap_or("").to_string();
+                        let slug: String = raw_name
+                            .to_ascii_lowercase()
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '-'
+                                }
+                            })
+                            .take(32)
+                            .collect();
+                        let slug = if slug.is_empty() { "node".to_string() } else { slug };
+                        let node_id = format!("relay_{slug}");
+                        let now = now_ms();
+                        let providers = msg["providers"].as_array().cloned().unwrap_or_default();
+                        let dht_stats = msg.get("dht_stats").cloned().filter(|v| !v.is_null());
+
+                        let node = LinkedNode {
+                            id: node_id.clone(),
+                            label: raw_name.chars().take(64).collect(),
+                            url: format!("wss-relay://{slug}"),
+                            auth_method: "passkey".into(),
+                            kind: "outbound".into(),
+                            online: true,
+                            last_seen_ms: now,
+                            dht_stats,
+                            providers,
+                            created_ms: now,
+                        };
                         let _ = db::put_item(
                             DB_TABLE,
                             &Item {
                                 pk: format!("nodes:{user_id}"),
-                                sk: Some(node_id),
+                                sk: Some(node_id.clone()),
                                 attributes_json: serde_json::to_string(&node).unwrap_or_default(),
                             },
                         );
+
+                        let ws_key = format!("node:{user_id}:{node_id}");
+                        send_ws_reply(
+                            response_out,
+                            200,
+                            &json!({ "type": "node_registered", "node_id": node_id, "label": node.label }),
+                            Some(&ws_key),
+                            None,
+                            None,
+                        );
                     }
-                }
-                send_json(response_out, 200, &json!({ "ok": true }), None);
-            }
 
-            (Method::Post, "/v1/relay/poll") => {
-                let Some((_user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
-                    send_error(response_out, 401, "invalid relay token");
-                    return;
-                };
-                let now = now_ms();
-
-                let mut claimed_job: Option<Value> = None;
-                if let Ok(qr) = db::query(&QueryRequest {
-                    table: DB_TABLE.into(),
-                    pk: format!("jobs:{node_id}"),
-                    sk_prefix: None,
-                    limit: Some(10),
-                    consistent_read: true,
-                }) {
-                    for item in qr.items {
-                        let Ok(mut val) = serde_json::from_str::<Value>(&item.attributes_json) else {
-                            continue;
+                    // 3. Browser dispatches a live search directly to its own outbound-linked node
+                    //    (ZERO solid:db writes — forwarded in-memory by solid-daemon!)
+                    "search_request" => {
+                        let Some(ref k) = cur_key else {
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "search_response", "req_id": msg["req_id"], "ok": false, "error": "Passkey sign-in required" }),
+                                None,
+                                None,
+                                None,
+                            );
+                            return;
                         };
-                        let created = val["created_ms"].as_u64().unwrap_or(0);
-                        // Prune stale uncollected ephemeral jobs (> 60s old)
-                        if now.saturating_sub(created) > 60_000 {
-                            if let Some(sk) = item.sk {
-                                let _ = db::delete_item(
-                                    DB_TABLE,
-                                    &KeyValue {
-                                        pk: format!("jobs:{node_id}"),
-                                        sk: Some(sk),
-                                    },
-                                );
-                            }
-                            continue;
-                        }
-                        if val["status"].as_str() == Some("pending") && claimed_job.is_none() {
-                            val["status"] = json!("claimed");
-                            if let Some(sk) = item.sk {
-                                let _ = db::put_item(
-                                    DB_TABLE,
-                                    &Item {
-                                        pk: format!("jobs:{node_id}"),
-                                        sk: Some(sk),
-                                        attributes_json: val.to_string(),
-                                    },
-                                );
-                            }
-                            claimed_job = Some(val);
-                        }
-                    }
-                }
-                send_json(response_out, 200, &json!({ "job": claimed_job }), None);
-            }
-
-            (Method::Post, "/v1/relay/respond") => {
-                let Some((_user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
-                    send_error(response_out, 401, "invalid relay token");
-                    return;
-                };
-                #[derive(Deserialize)]
-                struct Req {
-                    job_id: String,
-                    ok: bool,
-                    #[serde(default)]
-                    response: Option<Value>,
-                    #[serde(default)]
-                    error: Option<String>,
-                }
-                let Ok(req) = serde_json::from_slice::<Req>(&body) else {
-                    send_error(response_out, 400, "invalid relay respond JSON");
-                    return;
-                };
-                if let Ok(Some(item)) = db::get_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("jobs:{node_id}"),
-                        sk: Some(req.job_id.clone()),
-                    },
-                    true,
-                ) {
-                    if let Ok(mut val) = serde_json::from_str::<Value>(&item.attributes_json) {
-                        val["status"] = json!(if req.ok { "done" } else { "error" });
-                        val["response"] = req.response.unwrap_or(Value::Null);
-                        val["error"] = json!(req.error);
-                        // Strip original query payload once response is stored
-                        val["payload"] = Value::Null;
-                        if let Err(e) = db::put_item(
-                            DB_TABLE,
-                            &Item {
-                                pk: format!("jobs:{node_id}"),
-                                sk: Some(req.job_id),
-                                attributes_json: val.to_string(),
-                            },
-                        ) {
-                            send_error(response_out, 500, &format!("solid:db respond write failed: {e}"));
+                        let Some(rest) = k.strip_prefix("client:") else {
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "search_response", "req_id": msg["req_id"], "ok": false, "error": "unauthorized client key" }),
+                                None,
+                                None,
+                                None,
+                            );
+                            return;
+                        };
+                        let user_id = rest.split(':').next().unwrap_or("");
+                        let node_id = msg["node_id"].as_str().unwrap_or("");
+                        if user_id.is_empty() || node_id.is_empty() {
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "search_response", "req_id": msg["req_id"], "ok": false, "error": "missing node_id" }),
+                                None,
+                                None,
+                                None,
+                            );
                             return;
                         }
+                        let target_key = format!("node:{user_id}:{node_id}");
+                        let fwd = json!({
+                            "type": "search_request",
+                            "req_id": msg["req_id"],
+                            "reply_conn": conn_id,
+                            "query": msg["query"],
+                            "options": msg["options"],
+                        });
+                        send_ws_reply(
+                            response_out,
+                            200,
+                            &fwd,
+                            None,
+                            Some(&target_key),
+                            None,
+                        );
+                    }
+
+                    // 4. Private `vineyardd` streams individual verified results (with full body_text!)
+                    //    and final completion straight back to the waiting browser over WebSocket
+                    //    (ZERO solid:db storage of search queries or results!)
+                    "search_result" | "search_complete" | "search_response" => {
+                        let Some(ref k) = cur_key else {
+                            send_empty(response_out, 200);
+                            return;
+                        };
+                        if !k.starts_with("node:") {
+                            send_empty(response_out, 200);
+                            return;
+                        }
+                        let Some(reply_conn) = msg["reply_conn"].as_str().filter(|s| !s.is_empty()) else {
+                            send_empty(response_out, 200);
+                            return;
+                        };
+                        if msg_type != "search_result" {
+                            if let (Some(stats), Some(rest)) = (
+                                msg.get("dht_stats").filter(|v| !v.is_null()),
+                                k.strip_prefix("node:"),
+                            ) {
+                                if let Some((user_id, node_id)) = rest.split_once(':') {
+                                    if let Ok(Some(item)) = db::get_item(
+                                        DB_TABLE,
+                                        &KeyValue {
+                                            pk: format!("nodes:{user_id}"),
+                                            sk: Some(node_id.to_string()),
+                                        },
+                                        false,
+                                    ) {
+                                        if let Ok(mut n) = serde_json::from_str::<LinkedNode>(&item.attributes_json) {
+                                            n.dht_stats = Some(stats.clone());
+                                            n.last_seen_ms = now_ms();
+                                            n.online = true;
+                                            let _ = db::put_item(
+                                                DB_TABLE,
+                                                &Item {
+                                                    pk: format!("nodes:{user_id}"),
+                                                    sk: Some(node_id.to_string()),
+                                                    attributes_json: serde_json::to_string(&n).unwrap_or_default(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut out = msg.clone();
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.remove("reply_conn");
+                        }
+                        send_ws_reply(response_out, 200, &out, None, None, Some(reply_conn));
+                    }
+
+                    _ => {
+                        send_empty(response_out, 200);
                     }
                 }
-                send_json(response_out, 200, &json!({ "ok": true }), None);
+            }
+
+            (Method::Post, "/_solid/ws/disconnect") => {
+                if let Some(k) = query_param(query_str, "key").map(|k| percent_decode(&k)) {
+                    if let Some(rest) = k.strip_prefix("node:") {
+                        if let Some((user_id, node_id)) = rest.split_once(':') {
+                            if let Ok(Some(item)) = db::get_item(
+                                DB_TABLE,
+                                &KeyValue {
+                                    pk: format!("nodes:{user_id}"),
+                                    sk: Some(node_id.to_string()),
+                                },
+                                true,
+                            ) {
+                                if let Ok(mut n) = serde_json::from_str::<LinkedNode>(&item.attributes_json) {
+                                    n.online = false;
+                                    n.last_seen_ms = now_ms();
+                                    let _ = db::put_item(
+                                        DB_TABLE,
+                                        &Item {
+                                            pk: format!("nodes:{user_id}"),
+                                            sk: Some(node_id.to_string()),
+                                            attributes_json: serde_json::to_string(&n).unwrap_or_default(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                send_empty(response_out, 200);
             }
 
             // --- Built-In Low-Cost Public Vineyard DHT Endpoints ---
@@ -1224,26 +1215,71 @@ fn classify_privacy(query: &str) -> &'static str {
     "public"
 }
 
-fn auth_relay_token(auth_hdr: Option<&str>) -> Option<(String, String)> {
-    let tok = auth_hdr?.strip_prefix("Bearer ")?.trim();
-    if tok.is_empty() {
-        return None;
+fn query_param(qs: &str, key: &str) -> Option<String> {
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
     }
-    let h = sha256_hex(tok.as_bytes());
-    let item = db::get_item(
-        DB_TABLE,
-        &KeyValue {
-            pk: format!("relaytok:{h}"),
-            sk: Some("active".into()),
-        },
-        true,
-    )
-    .ok()
-    .flatten()?;
-    let val: Value = serde_json::from_str(&item.attributes_json).ok()?;
-    let uid = val["user_id"].as_str()?.to_string();
-    let nid = val["node_id"].as_str()?.to_string();
-    Some((uid, nid))
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn send_ws_reply(
+    response_out: ResponseOutparam,
+    status: u16,
+    val: &Value,
+    set_key: Option<&str>,
+    target_key: Option<&str>,
+    target_conn: Option<&str>,
+) {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    let headers = Fields::new();
+    let _ = headers.set(
+        &"content-type".to_string(),
+        &[b"application/json; charset=utf-8".to_vec()],
+    );
+    if let Some(k) = set_key {
+        let _ = headers.set(&"x-solid-ws-key".to_string(), &[k.as_bytes().to_vec()]);
+    }
+    if let Some(tk) = target_key {
+        let _ = headers.set(
+            &"x-solid-ws-target-key".to_string(),
+            &[tk.as_bytes().to_vec()],
+        );
+    }
+    if let Some(tc) = target_conn {
+        let _ = headers.set(
+            &"x-solid-ws-target-conn".to_string(),
+            &[tc.as_bytes().to_vec()],
+        );
+    }
+    send_bytes(response_out, status, headers, &body);
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

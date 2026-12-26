@@ -23,7 +23,119 @@ const state = {
   activeNodeId: HOSTED_NODE_ID,
   mode: "auto",
   lastPasskeyCommand: "",
+  ws: null,
+  wsReady: false,
+  pendingSearches: new Map(),
 };
+
+// --- Real-Time WebSocket Client (ZERO polling!) ---
+function ensureClientWebSocket() {
+  if (!state.user) return Promise.reject(new Error("Passkey sign-in required"));
+  if (state.ws && state.ws.readyState === WebSocket.OPEN && state.wsReady) {
+    return Promise.resolve(state.ws);
+  }
+  return new Promise((resolve, reject) => {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
+    state.ws = ws;
+    state.wsReady = false;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("WebSocket connection timed out"));
+      }
+    }, 8000);
+
+    ws.onopen = () => {
+      const tok = getAccountToken();
+      if (tok) {
+        ws.send(JSON.stringify({ type: "client_auth", token: tok }));
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.type === "client_ready") {
+        state.wsReady = true;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(ws);
+        }
+        return;
+      }
+      if (msg.type === "auth_required") {
+        const tok = getAccountToken();
+        if (tok) {
+          ws.send(JSON.stringify({ type: "client_auth", token: tok }));
+        } else if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error("Passkey sign-in required"));
+        }
+        return;
+      }
+      if (msg.type === "auth_error") {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(msg.error || "WebSocket auth failed"));
+        }
+        return;
+      }
+      if (msg.type === "search_result" || msg.type === "search_complete" || msg.type === "search_response") {
+        const pending = state.pendingSearches.get(msg.req_id);
+        if (!pending) return;
+        if (msg.type === "search_result") {
+          pending.onResult(msg.result);
+        } else {
+          state.pendingSearches.delete(msg.req_id);
+          clearTimeout(pending.timeout);
+          if (msg.ok === false) {
+            pending.reject(new Error(msg.error || "Private node search failed"));
+          } else {
+            pending.resolve(msg);
+          }
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error("WebSocket error"));
+      }
+    };
+
+    ws.onclose = () => {
+      state.wsReady = false;
+      if (state.ws === ws) state.ws = null;
+      for (const [id, p] of state.pendingSearches.entries()) {
+        clearTimeout(p.timeout);
+        p.reject(new Error("WebSocket disconnected"));
+        state.pendingSearches.delete(id);
+      }
+    };
+  });
+}
+
+function closeClientWebSocket() {
+  if (state.ws) {
+    try {
+      state.ws.close();
+    } catch {}
+    state.ws = null;
+    state.wsReady = false;
+  }
+}
 
 // --- Base64URL & Hex Helpers ---
 function bytesToHex(buf) {
@@ -142,6 +254,7 @@ async function refreshAccountSession() {
     updateAccountUI();
     if (state.user) {
       await syncLinkedNodesFromAccount();
+      ensureClientWebSocket().catch(() => {});
     }
   } catch {}
 }
@@ -287,6 +400,7 @@ async function loginVineyardPasskey() {
     state.user = fin.user;
     updateAccountUI();
     await syncLinkedNodesFromAccount();
+    ensureClientWebSocket().catch(() => {});
     renderNodesList();
     showStatus(`Signed in as @${state.user.username}.`);
   } catch (err) {
@@ -301,6 +415,7 @@ async function logoutVineyard() {
     headers: accountHeaders(false),
   });
   setAccountToken("");
+  closeClientWebSocket();
   state.user = null;
   updateAccountUI();
   renderNodesList();
@@ -513,48 +628,55 @@ async function executeSearch(query) {
   };
 
   try {
-    // Outbound-linked private node: dispatch ephemeral job via vineyard.grexie.com relay
+    // Outbound-linked private node: real-time streaming WebSocket (ZERO polling!)
     if (node.kind === "outbound") {
-      showStatus(`Dispatching encrypted search to private node ${node.label}...`);
-      const enqResp = await fetch(`/v1/nodes/${encodeURIComponent(node.id)}/search`, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: accountHeaders(true),
-        body: JSON.stringify(payload),
-      });
-      const enqData = await enqResp.json();
-      if (!enqResp.ok) throw new Error(enqData.error || `HTTP ${enqResp.status}`);
+      showStatus(`Streaming search over WebSocket to private node ${node.label}...`);
+      const ws = await ensureClientWebSocket();
+      const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let streamedCount = 0;
 
-      let finalResponse = null;
-      const deadline = Date.now() + 25000;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 250));
-        const pollResp = await fetch(
-          `/v1/nodes/${encodeURIComponent(node.id)}/jobs/${encodeURIComponent(enqData.job_id)}`,
-          { credentials: "same-origin", headers: accountHeaders(false) }
+      const completion = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          state.pendingSearches.delete(reqId);
+          reject(new Error(`Timed out waiting for ${node.label} over WebSocket`));
+        }, 30000);
+        state.pendingSearches.set(reqId, {
+          timeout,
+          onResult: (result) => {
+            streamedCount += 1;
+            appendResultCard(result);
+            showStatus(`Streaming Solid-verified results from ${node.label} (${streamedCount} received)...`);
+          },
+          resolve,
+          reject,
+        });
+        ws.send(
+          JSON.stringify({
+            type: "search_request",
+            req_id: reqId,
+            node_id: node.id,
+            query: payload.query,
+            options: payload.options,
+          })
         );
-        const pollData = await pollResp.json();
-        if (!pollResp.ok) throw new Error(pollData.error || `HTTP ${pollResp.status}`);
-        if (pollData.status === "done") {
-          finalResponse = pollData.response;
-          break;
-        }
-        if (pollData.status === "error") {
-          throw new Error(pollData.error || "private node failed search");
-        }
-      }
-      if (!finalResponse) {
-        throw new Error(`Timed out waiting for ${node.label} to reply`);
-      }
+      });
 
-      for (const r of finalResponse.results || []) {
-        appendResultCard(r);
+      const finalResponse = completion.response || {};
+      if (streamedCount === 0 && Array.isArray(finalResponse.results)) {
+        for (const r of finalResponse.results) {
+          appendResultCard(r);
+          streamedCount += 1;
+        }
+      }
+      if (completion.dht_stats) {
+        node.dhtStats = completion.dht_stats;
+        refreshActiveNodeStatus();
       }
       const parts = [
-        `${(finalResponse.results || []).length} Solid-verified result(s) from ${node.label}`,
-        `Privacy: ${finalResponse.privacy_class}`,
+        `${streamedCount} Solid-verified result(s) from ${node.label}`,
+        `Privacy: ${finalResponse.privacy_class || "public"}`,
         finalResponse.used_dht
-          ? `DHT candidates: ${finalResponse.dht_candidate_count}`
+          ? `DHT candidates: ${finalResponse.dht_candidate_count ?? 0}`
           : "DHT bypassed",
       ];
       if (finalResponse.used_provider) parts.push(`Local provider: ${finalResponse.used_provider}`);
@@ -562,8 +684,8 @@ async function executeSearch(query) {
         parts.push(`Seeded ${finalResponse.published_count} public doc(s) to DHT`);
       }
       showStatus(parts.join(" · "));
-      if ((finalResponse.results || []).length === 0) {
-        resultsList.innerHTML = `<div class="result-card"><p class="result-excerpt">No verified results on ${escapeHtml(node.label)} yet. Configure a local provider (<code>TAVILY_API_KEY</code>, <code>BRAVE_API_KEY</code>, <code>EXA_API_KEY</code>, or <code>SEARXNG_URL</code>) on ${escapeHtml(node.label)} or bootstrap DHT peers to populate results.</p></div>`;
+      if (streamedCount === 0) {
+        resultsList.innerHTML = `<div class="result-card"><p class="result-excerpt">No verified results on ${escapeHtml(node.label)} yet. Configure a local provider (<code>TAVILY_API_KEY</code>, <code>BRAVE_API_KEY</code>, <code>EXA_API_KEY</code>, or <code>SEARXNG_URL</code>) on ${escapeHtml(node.label)} or bootstrap DHT peers.</p></div>`;
       }
       return;
     }
@@ -654,6 +776,7 @@ function appendResultCard(r) {
     <a class="result-title" href="${escapeAttr(r.final_url || r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.title || r.url)}</a>
     <div class="result-url">${escapeHtml(r.final_url || r.url)}</div>
     <p class="result-excerpt">${escapeHtml(r.excerpt || "")}</p>
+    ${r.body_text ? `<details class="body-preview"><summary>View verified page text (${r.body_text.length.toLocaleString()} chars)</summary><div class="body-preview-text">${escapeHtml(r.body_text)}</div></details>` : ""}
     <div class="score-row">
       <span>Score <strong>${pct(r.scores.composite)}</strong></span>
       <span>Relevance <strong>${pct(r.scores.relevance)}</strong></span>

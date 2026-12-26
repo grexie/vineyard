@@ -8,6 +8,8 @@
 //! - Or pass `--hosted-low-cost` to run a strictly metered, rate-limited public DHT search
 //!   gateway for `vineyard.grexie.com` that bounds Grexie-owned CPU, memory, and bandwidth.
 
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
@@ -20,8 +22,9 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use url::Url;
 use vineyard::{
@@ -531,8 +534,11 @@ fn default_machine_hostname() -> String {
 
 struct HyperIo<S>(S);
 
-/// Outbound reverse-link relay loop so a private `vineyardd` behind NAT/Tailscale connects
-/// outbound to `vineyard.grexie.com` (zero inbound ports exposed).
+/// Outbound RFC 6455 WebSocket reverse-link relay loop (`wss://<hub>/ws/node`).
+///
+/// Zero polling, zero idle Wasm fuel, zero idle `solid:db` RCU: `solid-daemon` holds the
+/// WebSocket open in Rust/Tokio, answers Ping/Pong on the host, and wakes Wasm only when a
+/// real search request or result frame is exchanged.
 async fn run_outbound_relay(
     hub_url: String,
     node_name: String,
@@ -540,205 +546,313 @@ async fn run_outbound_relay(
     node: Arc<VineyardNode>,
 ) {
     let hub = hub_url.trim_end_matches('/').to_string();
-    eprintln!("[vineyardd] outbound relay enabled -> {hub} (name='{node_name}')");
+    eprintln!("[vineyardd] outbound WebSocket relay enabled -> {hub}/ws/node (name='{node_name}')");
 
     loop {
-        let reg_body = json!({
-            "name": node_name,
-            "credential_id": passkey.credential_id,
-            "public_key_hex": passkey.public_key_hex,
-            "dht_stats": node.dht_stats(),
-            "providers": node.list_providers(),
-        });
-
-        let relay_token = match relay_post_json(&format!("{hub}/v1/relay/register"), None, &reg_body).await {
-            Ok((200, val)) => match val["relay_token"].as_str() {
-                Some(tok) => {
-                    eprintln!(
-                        "[vineyardd] connected outbound to {hub} as '{}'",
-                        val["node_id"].as_str().unwrap_or(&node_name)
-                    );
-                    tok.to_string()
-                }
-                None => {
-                    eprintln!("[vineyardd] relay register missing token: {val}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            },
-            Ok((status, val)) => {
-                eprintln!("[vineyardd] relay register HTTP {status}: {val}");
-                tokio::time::sleep(Duration::from_secs(8)).await;
-                continue;
-            }
-            Err(e) => {
-                eprintln!("[vineyardd] relay register failed: {e}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-
-        let mut last_hb = tokio::time::Instant::now();
-        loop {
-            // Periodic heartbeat with live DHT & provider telemetry (every 25s to keep relay cost low)
-            if last_hb.elapsed() >= Duration::from_secs(25) {
-                let hb = json!({
-                    "dht_stats": node.dht_stats(),
-                    "providers": node.list_providers(),
-                });
-                match relay_post_json(&format!("{hub}/v1/relay/heartbeat"), Some(&relay_token), &hb).await {
-                    Ok((200, _)) => last_hb = tokio::time::Instant::now(),
-                    Ok((401, _)) => break, // re-register
-                    _ => {}
-                }
-            }
-
-            // Poll for ephemeral search/verify jobs dispatched by the Passkey owner
-            match relay_post_json(&format!("{hub}/v1/relay/poll"), Some(&relay_token), &json!({})).await {
-                Ok((200, val)) => {
-                    if let Some(job) = val.get("job").filter(|j| !j.is_null()) {
-                        let job_id = job["job_id"].as_str().unwrap_or("").to_string();
-                        let op = job["op"].as_str().unwrap_or("search");
-                        let started = tokio::time::Instant::now();
-                        let reply = match op {
-                            "search" => {
-                                let query = job["payload"]["query"].as_str().unwrap_or("");
-                                let opts: SearchOptions = serde_json::from_value(
-                                    job["payload"]["options"].clone(),
-                                )
-                                .unwrap_or_default();
-                                match node.search(query, opts).await {
-                                    Ok(mut resp) => {
-                                        // Strip bulky full body_text before relaying to the browser UI
-                                        // so relay payloads stay tiny (~5-15 KiB) and fast.
-                                        for r in &mut resp.results {
-                                            r.body_text.clear();
-                                        }
-                                        eprintln!(
-                                            "[vineyardd] relay job {job_id} done in {}ms ({} results, provider={:?}, published={})",
-                                            started.elapsed().as_millis(),
-                                            resp.results.len(),
-                                            resp.used_provider,
-                                            resp.published_count
-                                        );
-                                        json!({
-                                            "job_id": job_id,
-                                            "ok": true,
-                                            "response": resp,
-                                        })
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[vineyardd] relay job {job_id} error: {e}");
-                                        json!({
-                                            "job_id": job_id,
-                                            "ok": false,
-                                            "error": e.to_string(),
-                                        })
-                                    }
-                                }
-                            }
-                            other => json!({
-                                "job_id": job_id,
-                                "ok": false,
-                                "error": format!("unsupported relay op '{other}'"),
-                            }),
-                        };
-                        match relay_post_json(
-                            &format!("{hub}/v1/relay/respond"),
-                            Some(&relay_token),
-                            &reply,
-                        )
-                        .await
-                        {
-                            Ok((200, _)) => {}
-                            Ok((st, body)) => {
-                                eprintln!("[vineyardd] relay respond HTTP {st} for {job_id}: {body}");
-                            }
-                            Err(e) => {
-                                eprintln!("[vineyardd] relay respond failed for {job_id}: {e}");
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        continue;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
-                }
-                Ok((401, _)) => break, // re-register
-                Ok(_) => tokio::time::sleep(Duration::from_secs(3)).await,
-                Err(_) => tokio::time::sleep(Duration::from_secs(4)).await,
-            }
+        match run_ws_session(&hub, &node_name, &passkey, node.clone()).await {
+            Ok(()) => eprintln!("[vineyardd] WebSocket relay closed; reconnecting in 3s..."),
+            Err(e) => eprintln!("[vineyardd] WebSocket relay error: {e}; reconnecting in 4s..."),
         }
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 
-async fn relay_post_json(
-    full_url: &str,
-    bearer: Option<&str>,
-    body_val: &Value,
-) -> anyhow::Result<(u16, Value)> {
-    let parsed = Url::parse(full_url)?;
+trait AsyncRw: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncRw for T {}
+
+async fn run_ws_session(
+    hub: &str,
+    node_name: &str,
+    passkey: &PasskeyCredential,
+    node: Arc<VineyardNode>,
+) -> anyhow::Result<()> {
+    let ws_url = format!("{hub}/ws/node");
+    let parsed = Url::parse(&ws_url)?;
     let scheme = parsed.scheme().to_ascii_lowercase();
+    let is_tls = scheme == "https" || scheme == "wss";
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("missing host"))?
+        .ok_or_else(|| anyhow::anyhow!("missing host in --connect URL"))?
         .to_string();
     let port = parsed
         .port_or_known_default()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-    let mut uri = parsed.path().to_string();
-    if let Some(q) = parsed.query() {
-        uri.push('?');
-        uri.push_str(q);
-    }
-    let authority = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        .unwrap_or(if is_tls { 443 } else { 80 });
+    let path = parsed.path().to_string();
+    let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
         host.clone()
     } else {
         format!("{host}:{port}")
     };
-    let bytes = serde_json::to_vec(body_val)?;
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("host", authority)
-        .header("user-agent", "vineyardd-relay/0.1")
-        .header("content-type", "application/json");
-    if let Some(tok) = bearer {
-        builder = builder.header("authorization", format!("Bearer {tok}"));
-    }
-    let req = builder.body(Full::new(Bytes::from(bytes)))?;
 
-    let fut = async move {
-        let tcp = TcpStream::connect((host.as_str(), port)).await?;
-        let (status, raw) = if scheme == "https" {
-            let tls_cfg = relay_tls_config()?;
-            let connector = TlsConnector::from(tls_cfg);
-            let sni = rustls::pki_types::ServerName::try_from(host)?;
-            let tls = connector.connect(sni, tcp).await?;
-            relay_http1(tls, req).await?
-        } else {
-            relay_http1(tcp, req).await?
-        };
-        let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
-            json!({ "raw": String::from_utf8_lossy(&raw) })
-        });
-        Ok::<_, anyhow::Error>((status, parsed))
+    let tcp = TcpStream::connect((host.as_str(), port)).await?;
+    let mut stream: Box<dyn AsyncRw> = if is_tls {
+        let tls_cfg = relay_tls_config()?;
+        let connector = TlsConnector::from(tls_cfg);
+        let sni = rustls::pki_types::ServerName::try_from(host.clone())?;
+        let tls = connector.connect(sni, tcp).await?;
+        Box::new(tls)
+    } else {
+        Box::new(tcp)
     };
 
-    tokio::time::timeout(Duration::from_secs(12), fut).await?
+    // RFC 6455 HTTP/1.1 Upgrade handshake
+    let key_bytes = &vineyard::core::NodeIdentity::generate().to_seed_bytes()[..16];
+    let ws_key = B64_STD.encode(key_bytes);
+    let handshake = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         User-Agent: vineyardd-ws/0.1\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).await?;
+    stream.flush().await?;
+
+    // Read HTTP response headers up to \r\n\r\n
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut one = [0u8; 1];
+    loop {
+        stream.read_exact(&mut one).await?;
+        resp_buf.push(one[0]);
+        if resp_buf.len() >= 4 && &resp_buf[resp_buf.len() - 4..] == b"\r\n\r\n" {
+            break;
+        }
+        if resp_buf.len() > 16 * 1024 {
+            anyhow::bail!("WebSocket handshake response too large");
+        }
+    }
+    let header_text = String::from_utf8_lossy(&resp_buf);
+    if !header_text.starts_with("HTTP/1.1 101") {
+        let first_line = header_text.lines().next().unwrap_or("");
+        anyhow::bail!("WebSocket upgrade rejected: {first_line}");
+    }
+
+    // Send Passkey-bound `node_register` frame immediately
+    let reg = json!({
+        "type": "node_register",
+        "name": node_name,
+        "credential_id": passkey.credential_id,
+        "public_key_hex": passkey.public_key_hex,
+        "dht_stats": node.dht_stats(),
+        "providers": node.list_providers(),
+    });
+    ws_write_frame(&mut stream, 0x1, &serde_json::to_vec(&reg)?).await?;
+
+    let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>)>(64);
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.tick().await; // skip immediate first tick
+
+    loop {
+        tokio::select! {
+            frame_res = ws_read_frame(&mut stream) => {
+                let Some((opcode, payload)) = frame_res? else {
+                    break;
+                };
+                match opcode {
+                    0x8 => {
+                        let _ = ws_write_frame(&mut stream, 0x8, &[]).await;
+                        break;
+                    }
+                    0x9 => {
+                        // Reply to server Ping with Pong
+                        ws_write_frame(&mut stream, 0xA, &payload).await?;
+                    }
+                    0xA => {} // Pong
+                    0x1 => {
+                        let Ok(msg) = serde_json::from_slice::<Value>(&payload) else {
+                            continue;
+                        };
+                        match msg["type"].as_str().unwrap_or("") {
+                            "node_registered" => {
+                                eprintln!(
+                                    "[vineyardd] WebSocket connected to {hub} as '{}' (zero-poll WSS active)",
+                                    msg["node_id"].as_str().unwrap_or(node_name)
+                                );
+                            }
+                            "node_error" => {
+                                anyhow::bail!(
+                                    "hub rejected node registration: {}",
+                                    msg["error"].as_str().unwrap_or("unknown")
+                                );
+                            }
+                            "search_request" => {
+                                let req_id = msg["req_id"].as_str().unwrap_or("").to_string();
+                                let reply_conn = msg["reply_conn"].as_str().unwrap_or("").to_string();
+                                let query = msg["query"].as_str().unwrap_or("").to_string();
+                                let opts: SearchOptions = serde_json::from_value(msg["options"].clone())
+                                    .unwrap_or_default();
+                                let n = node.clone();
+                                let tx = out_tx.clone();
+                                tokio::spawn(async move {
+                                    let started = tokio::time::Instant::now();
+                                    match n.search(&query, opts).await {
+                                        Ok(resp) => {
+                                            let count = resp.results.len();
+                                            // Stream EVERY verified result (with FULL body_text!) as its own WS frame
+                                            for r in &resp.results {
+                                                let item_frame = json!({
+                                                    "type": "search_result",
+                                                    "req_id": req_id,
+                                                    "reply_conn": reply_conn,
+                                                    "result": r,
+                                                });
+                                                if let Ok(bytes) = serde_json::to_vec(&item_frame) {
+                                                    let _ = tx.send((0x1, bytes)).await;
+                                                }
+                                            }
+                                            let done_frame = json!({
+                                                "type": "search_complete",
+                                                "req_id": req_id,
+                                                "reply_conn": reply_conn,
+                                                "ok": true,
+                                                "dht_stats": n.dht_stats(),
+                                                "response": {
+                                                    "query": resp.query,
+                                                    "privacy_class": resp.privacy_class,
+                                                    "privacy_reasons": resp.privacy_reasons,
+                                                    "used_dht": resp.used_dht,
+                                                    "used_provider": resp.used_provider,
+                                                    "dht_candidate_count": resp.dht_candidate_count,
+                                                    "published_count": resp.published_count,
+                                                    "results": [],
+                                                }
+                                            });
+                                            eprintln!(
+                                                "[vineyardd] WSS search {req_id} done in {}ms ({count} results with full body_text, provider={:?}, published={})",
+                                                started.elapsed().as_millis(),
+                                                resp.used_provider,
+                                                resp.published_count
+                                            );
+                                            if let Ok(bytes) = serde_json::to_vec(&done_frame) {
+                                                let _ = tx.send((0x1, bytes)).await;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[vineyardd] WSS search {req_id} failed: {e}");
+                                            let err_frame = json!({
+                                                "type": "search_complete",
+                                                "req_id": req_id,
+                                                "reply_conn": reply_conn,
+                                                "ok": false,
+                                                "error": e.to_string(),
+                                            });
+                                            if let Ok(bytes) = serde_json::to_vec(&err_frame) {
+                                                let _ = tx.send((0x1, bytes)).await;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some((op, payload)) = out_rx.recv() => {
+                ws_write_frame(&mut stream, op, &payload).await?;
+            }
+            _ = ping_interval.tick() => {
+                // RFC 6455 Ping answered natively by solid-daemon host (0 Wasm fuel, 0 DB RCU!)
+                ws_write_frame(&mut stream, 0x9, b"ping").await?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
-async fn relay_http1<S>(stream: S, req: Request<Full<Bytes>>) -> anyhow::Result<(u16, Vec<u8>)>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(HyperIo(stream)).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let resp = sender.send_request(req).await?;
-    let status = resp.status().as_u16();
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok((status, body.to_vec()))
+/// Write a masked RFC 6455 client WebSocket frame.
+async fn ws_write_frame<S: AsyncWrite + Unpin + ?Sized>(
+    stream: &mut S,
+    opcode: u8,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0f)); // FIN=1
+    let len = payload.len();
+    if len <= 125 {
+        header.push(0x80 | (len as u8));
+    } else if len <= 65_535 {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mask_seed = vineyard::core::NodeIdentity::generate().to_seed_bytes();
+    let mask = [mask_seed[0], mask_seed[1], mask_seed[2], mask_seed[3]];
+    header.extend_from_slice(&mask);
+    stream.write_all(&header).await?;
+
+    let mut masked = payload.to_vec();
+    for (i, b) in masked.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+    stream.write_all(&masked).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Read an RFC 6455 WebSocket frame (reassembling fragmented continuation frames if any).
+async fn ws_read_frame<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
+    let mut msg_opcode = 0u8;
+    let mut acc = Vec::new();
+    loop {
+        let mut h2 = [0u8; 2];
+        match stream.read_exact(&mut h2).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let fin = (h2[0] & 0x80) != 0;
+        let opcode = h2[0] & 0x0f;
+        let masked = (h2[1] & 0x80) != 0;
+        let mut len = (h2[1] & 0x7f) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await?;
+            len = u16::from_be_bytes(ext) as usize;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await?;
+            len = u64::from_be_bytes(ext) as usize;
+        }
+        if len > 8 * 1024 * 1024 {
+            anyhow::bail!("incoming WebSocket frame exceeded 8 MiB");
+        }
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            stream.read_exact(&mut m).await?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut payload).await?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+        }
+        if opcode >= 0x8 {
+            // Control frame (Close/Ping/Pong)
+            return Ok(Some((opcode, payload)));
+        }
+        if opcode != 0 {
+            msg_opcode = opcode;
+        }
+        acc.extend_from_slice(&payload);
+        if fin {
+            return Ok(Some((msg_opcode, acc)));
+        }
+    }
 }
 
 fn relay_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {

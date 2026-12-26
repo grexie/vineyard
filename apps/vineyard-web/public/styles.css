@@ -409,6 +409,31 @@ code {
   color: var(--text-muted);
 }
 
+.body-preview {
+  margin: 0 0 0.7rem;
+  font-size: 0.82rem;
+}
+
+.body-preview summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+  user-select: none;
+}
+
+.body-preview-text {
+  margin-top: 0.5rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+  max-height: 260px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
 .score-row {
   display: flex;
   flex-wrap: wrap;
