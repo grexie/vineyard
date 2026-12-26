@@ -3,164 +3,127 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Vineyard — Decentralised Search</title>
-  <meta name="description" content="Decentralised P2P search powered by the Vineyard DHT and Solid-sandboxed local verification. Sign in with Passkey and link your self-hosted vineyardd instances." />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=7" />
+  <title>Vineyard</title>
+  <meta name="description" content="Private, community-powered web search verified locally on your own node." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=8" />
   <meta name="referrer" content="no-referrer" />
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link rel="stylesheet" href="/styles.css?v=8" />
 </head>
-<body>
-  <header class="top-nav">
-    <div class="nav-inner">
-      <a class="brand" href="/">
-        <img src="/favicon.svg?v=7" alt="" width="24" height="24" />
-        <span class="brand-name">Vineyard</span>
-        <span class="brand-tag">P2P DHT</span>
+<body class="mode-home">
+  <!-- Top Bar (minimal on home; becomes classic search header when results are shown) -->
+  <header class="top-bar">
+    <div class="top-bar-inner">
+      <a class="header-brand" href="/" id="btn-home" aria-label="Vineyard Home">
+        <img src="/favicon.svg?v=8" alt="" width="28" height="28" />
+        <span>Vineyard</span>
       </a>
 
-      <div class="nav-actions">
-        <button type="button" class="node-pill" id="btn-open-nodes" title="Switch or link self-hosted vineyardd nodes">
+      <!-- Compact inline search bar shown only in results mode -->
+      <form class="header-search-form" id="header-search-form" autocomplete="off">
+        <div class="search-pill compact">
+          <svg class="search-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input
+            type="search"
+            id="header-search-input"
+            name="q"
+            placeholder="Search the web…"
+            aria-label="Search query"
+            required
+          />
+          <button type="submit" class="search-go-btn" aria-label="Search">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </button>
+        </div>
+      </form>
+
+      <div class="top-actions">
+        <button type="button" class="quiet-pill" id="btn-open-nodes" title="Search node &amp; preferences">
           <span class="dot" id="active-node-dot"></span>
-          <span id="active-node-label">Vineyard Public DHT</span>
+          <span id="active-node-label">Vineyard</span>
         </button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-passkey-account">
-          Passkey Sign-In
+        <button type="button" class="quiet-pill account-pill" id="btn-passkey-account">
+          Sign in
         </button>
-        <button type="button" class="icon-btn" id="btn-theme" title="Toggle theme" aria-label="Toggle theme">
+        <button type="button" class="icon-btn" id="btn-theme" title="Toggle appearance" aria-label="Toggle appearance">
           ◐
         </button>
       </div>
     </div>
   </header>
 
-  <main class="shell">
-    <!-- Hero & Search Box -->
-    <section class="search-hero" id="search-hero">
-      <h1 class="hero-title">Knowledge, verified locally.</h1>
-      <p class="hero-sub">
-        Discovery from the community Vineyard DHT. Verification, privacy gating, and ranking on your own
-        <code>vineyardd</code> node — zero search history stored.
-      </p>
+  <!-- Centered Home Search View -->
+  <main class="home-stage" id="home-stage">
+    <div class="home-center">
+      <div class="home-logo">
+        <img src="/favicon.svg?v=8" alt="" width="44" height="44" />
+        <h1>Vineyard</h1>
+      </div>
 
-      <form class="search-form" id="search-form" autocomplete="off">
-        <div class="search-input-wrap">
+      <form class="home-search-form" id="search-form" autocomplete="off">
+        <div class="search-pill">
+          <svg class="search-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
           <input
             type="search"
             id="search-input"
             name="q"
-            placeholder="Search the Vineyard DHT or your linked node..."
+            placeholder="Search the web privately…"
             aria-label="Search query"
+            autofocus
             required
           />
-          <button type="submit" class="btn btn-primary" id="btn-search">Search</button>
-        </div>
-
-        <div class="search-controls">
-          <div class="segmented" role="group" aria-label="Search mode">
-            <button type="button" class="seg active" data-mode="auto">Auto</button>
-            <button type="button" class="seg" data-mode="dht_only">DHT Only</button>
-            <button type="button" class="seg" data-mode="provider_only">Local Provider</button>
-          </div>
-
-          <label class="control-inline" for="provider-select">
-            <span>Provider</span>
-            <select id="provider-select">
-              <option value="">Auto fallback</option>
-            </select>
-          </label>
-
-          <label class="control-toggle">
-            <input type="checkbox" id="chk-publish" checked />
-            <span>Seed verified public hits to DHT</span>
-          </label>
+          <button type="submit" class="search-go-btn" id="btn-search" aria-label="Search">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </button>
         </div>
       </form>
 
-      <div class="telemetry-strip" id="telemetry-strip">
-        <span class="chip" id="chip-endpoint">Node: Vineyard Public DHT</span>
-        <span class="chip" id="chip-auth">Account: Guest</span>
-        <span class="chip" id="chip-dht">DHT: connecting…</span>
-        <span class="chip" id="chip-providers">Providers: DHT-only</span>
-      </div>
-    </section>
-
-    <!-- Status / Privacy Gate Banner -->
-    <section class="status-bar hidden" id="status-bar" aria-live="polite"></section>
-
-    <!-- Streaming Verified Results -->
-    <section class="results-list" id="results-list" aria-live="polite"></section>
-
-    <!-- Empty-State Quick Start Cards -->
-    <section class="quickstart" id="quickstart">
-      <div class="qs-grid">
-        <article class="card">
-          <h3>1. Passkey Account (Zero Passwords)</h3>
-          <p>
-            Sign in to <code>vineyard.grexie.com</code> with Touch ID, Face ID, or a hardware
-            security key. Your Passkey syncs your linked <code>vineyardd</code> endpoints — never
-            your searches or API keys.
-          </p>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-qs-passkey">
-            Sign In / Create Passkey
-          </button>
-        </article>
-        <article class="card">
-          <h3>2. Link Your Self-Hosted <code>vineyardd</code></h3>
-          <p>
-            Run <code>vineyardd</code> on your own server or Tailnet with your own pluggable
-            provider (Tavily, Brave, Exa, or SearXNG). Searches then execute exclusively on your
-            own infrastructure.
-          </p>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-qs-link">
-            Link Self-Hosted Node
-          </button>
-        </article>
-        <article class="card">
-          <h3>3. Solid-Sandboxed Verification</h3>
-          <p>
-            Every DHT candidate is fetched safely with SSRF/DNS-rebinding defense, parsed inside a
-            metered Solid <code>wasip2</code> sandbox, checked for prompt injection, and scored
-            locally before streaming here.
-          </p>
-        </article>
-      </div>
-    </section>
+      <p class="home-tagline">
+        Private, community-indexed search · verified locally · zero search history.
+        <button type="button" class="link-btn" id="btn-home-settings">Connect your node</button>
+      </p>
+    </div>
   </main>
 
-  <!-- Passkey Account & Linked Self-Hosted vineyardd Modal -->
+  <!-- Clean Search Engine Results View -->
+  <section class="results-stage" id="results-stage">
+    <div class="results-container">
+      <div class="results-summary hidden" id="status-bar" aria-live="polite"></div>
+      <div class="results-stream" id="results-list" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- Settings, Passkey Account & Linked Nodes Modal -->
   <div class="modal-backdrop hidden" id="node-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal">
       <div class="modal-header">
         <div>
-          <h2 id="modal-title">Passkey Account &amp; Linked <code>vineyardd</code> Nodes</h2>
+          <h2 id="modal-title">Vineyard Settings &amp; Nodes</h2>
           <p class="modal-sub">
-            Sign in with a Passkey to sync your self-hosted <code>vineyardd</code> endpoints and
-            authorize them with the exact same Passkey. Zero search history is ever stored.
+            Sign in with a Passkey to connect your private <code>vineyardd</code> node. Zero search history is stored.
           </p>
         </div>
         <button type="button" class="icon-btn" id="btn-close-modal" aria-label="Close">✕</button>
       </div>
 
       <div class="modal-body">
-        <!-- Passkey Account Section -->
+        <!-- Passkey Account -->
         <div class="section-block" id="auth-signed-out">
           <div class="section-head">
-            <h3>Sign In with Passkey</h3>
+            <h3>Passkey Account</h3>
             <button type="button" class="btn btn-primary btn-sm" id="btn-modal-login">
-              Sign In with Existing Passkey
+              Sign In with Passkey
             </button>
           </div>
           <p class="hint">
-            New to Vineyard? Pick any handle (no email or password required) to create a Passkey
-            bound to <code>vineyard.grexie.com</code>:
+            New here? Pick a handle to create a passwordless Passkey account:
           </p>
           <form class="form-grid" id="register-passkey-form">
             <label>
               <span>Handle</span>
-              <input type="text" id="reg-username" placeholder="e.g. tim" minlength="2" maxlength="48" required />
+              <input type="text" id="reg-username" placeholder="e.g. alex" minlength="2" maxlength="48" required />
             </label>
             <div style="display:flex; align-items:flex-end;">
-              <button type="submit" class="btn btn-secondary btn-sm">Create Passkey Account</button>
+              <button type="submit" class="btn btn-secondary btn-sm">Create Passkey</button>
             </div>
           </form>
         </div>
@@ -169,20 +132,20 @@
           <div class="section-head">
             <div>
               <h3 id="signed-in-handle">Signed in</h3>
-              <p class="hint" style="margin:0;">Your linked <code>vineyardd</code> nodes sync to your Passkey account (search history is never stored).</p>
+              <p class="hint" style="margin:0;">Your linked private nodes stay connected to this Passkey.</p>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-logout">Sign Out</button>
           </div>
           <div id="account-passkey-cmd-wrap" class="code-box hidden" style="margin-top:0.75rem;">
             <div class="code-head">
-              <span>Connect a private <code>vineyardd</code> outbound (no inbound ports needed)</span>
-              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-cmd">Copy command</button>
+              <span>Run on your own machine to link outbound (no open ports)</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-cmd">Copy</button>
             </div>
             <pre id="passkey-cmd"></pre>
           </div>
         </div>
 
-        <!-- Linked Nodes List -->
+        <!-- Active Nodes -->
         <div class="section-block">
           <div class="section-head">
             <h3>Search Nodes</h3>
@@ -190,46 +153,63 @@
           <div id="nodes-list" class="nodes-list"></div>
         </div>
 
-        <!-- Add / Link New Self-Hosted Instance -->
-        <form class="section-block" id="add-node-form">
-          <h3>Link a Self-Hosted <code>vineyardd</code> Instance</h3>
-          <p class="hint">
-            Use an <code>https://</code> endpoint (e.g. Tailscale Serve, Cloudflare Tunnel, or Caddy)
-            when accessing from Safari on <code>https://vineyard.grexie.com</code>. Local
-            <code>http://127.0.0.1:7432</code> works in Chromium browsers or local <code>solid run</code>.
-          </p>
-          <div class="form-grid">
-            <label>
-              <span>Label</span>
-              <input type="text" id="new-node-label" placeholder="Home Server / Tailnet Node" required />
-            </label>
-            <label>
-              <span>Base URL</span>
-              <input type="url" id="new-node-url" placeholder="https://vineyard.my-tailnet.ts.net" required />
-            </label>
-          </div>
-          <div class="form-grid">
-            <label>
-              <span>Node Auth Method</span>
-              <select id="new-node-auth">
-                <option value="passkey">WebAuthn Passkey (Recommended)</option>
-                <option value="bearer">Static Bearer Token (pinotd token)</option>
-                <option value="none">Open / No Auth</option>
+        <!-- Search Preferences -->
+        <div class="section-block">
+          <h3>Search Preferences</h3>
+          <div class="prefs-row">
+            <div class="segmented" role="group" aria-label="Search mode">
+              <button type="button" class="seg active" data-mode="auto">Auto</button>
+              <button type="button" class="seg" data-mode="dht_only">DHT Only</button>
+              <button type="button" class="seg" data-mode="provider_only">Local Provider</button>
+            </div>
+            <label class="control-inline" for="provider-select">
+              <span>Provider</span>
+              <select id="provider-select">
+                <option value="">Auto fallback</option>
               </select>
             </label>
-            <label id="bearer-input-wrap" class="hidden">
-              <span>Bearer Token (kept in sessionStorage only)</span>
-              <input type="password" id="new-node-token" placeholder="Optional API token" />
+            <label class="control-toggle">
+              <input type="checkbox" id="chk-publish" checked />
+              <span>Share verified public pages to DHT</span>
             </label>
           </div>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary btn-sm">Link &amp; Switch to Node</button>
-          </div>
-        </form>
+        </div>
+
+        <!-- Direct Node Link (Advanced) -->
+        <details class="advanced-link">
+          <summary>Link a direct HTTPS <code>vineyardd</code> URL manually</summary>
+          <form class="section-block" id="add-node-form" style="margin-top:0.75rem;">
+            <div class="form-grid">
+              <label>
+                <span>Label</span>
+                <input type="text" id="new-node-label" placeholder="Home Server" required />
+              </label>
+              <label>
+                <span>Base URL</span>
+                <input type="url" id="new-node-url" placeholder="https://vineyard.example.com" required />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label>
+                <span>Auth Method</span>
+                <select id="new-node-auth">
+                  <option value="passkey">WebAuthn Passkey</option>
+                  <option value="bearer">Bearer Token</option>
+                  <option value="none">None</option>
+                </select>
+              </label>
+              <label id="bearer-input-wrap" class="hidden">
+                <span>Bearer Token</span>
+                <input type="password" id="new-node-token" placeholder="API token" />
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Link Node</button>
+          </form>
+        </details>
       </div>
     </div>
   </div>
 
-  <script src="/app.js?v=7"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>
