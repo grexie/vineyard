@@ -1155,15 +1155,16 @@ impl<S: AsyncWrite + Unpin> hyper::rt::Write for HyperIo<S> {
     }
 }
 
-/// Keep full `body_text` on every MCP RPC result while staying safely below Solid Hosted's
-/// 512 KiB WebSocket frame cap and 400 KiB transient `solid:db` fallback cap.
+/// Keep rich verified `body_text` on every MCP RPC result while staying lean for Wasm JSON
+/// serialization fuel budgets and LLM context windows (strips base64 favicons on text-only MCP).
 fn cap_results_for_rpc(results: &mut [vineyard::core::VerifiedResult]) {
     if results.is_empty() {
         return;
     }
-    let max_chars = (240_000 / results.len()).min(32_768);
+    let max_chars = (64_000 / results.len()).min(12_000);
     for r in results.iter_mut() {
         truncate_string_chars(&mut r.body_text, max_chars);
+        r.favicon_data_uri = None;
     }
 }
 

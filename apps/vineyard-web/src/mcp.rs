@@ -261,10 +261,9 @@ pub fn handle_mcp(
                                 "content": [
                                     {
                                         "type": "text",
-                                        "text": serde_json::to_string_pretty(&result_val).unwrap_or_default()
+                                        "text": serde_json::to_string(&result_val).unwrap_or_default()
                                     }
                                 ],
-                                "structuredContent": result_val,
                                 "isError": false
                             }
                         }),
@@ -663,7 +662,7 @@ fn invoke_ws_node_rpc(target_key: &str, op: &str, payload: Value) -> Result<Valu
         // Live web fetch/Solid verification exceeded 1.8s: wait briefly for the `$message` handler
         // to drop the transient `rpc_reply` into `solid:db`, then delete it immediately on read!
         let start = now_ms();
-        while now_ms().saturating_sub(start) < 12_000 {
+        while now_ms().saturating_sub(start) < 4_500 {
             if let Ok(Some(item)) = db::get_item(
                 DB_TABLE,
                 &KeyValue {
@@ -683,11 +682,11 @@ fn invoke_ws_node_rpc(target_key: &str, op: &str, payload: Value) -> Result<Valu
                     .map_err(|e| format!("invalid stored rpc_reply JSON: {e}"))?;
                 return unwrap_rpc_reply(val);
             }
-            // Brief non-busy sleep via WASI monotonic pollable (120ms)
-            let p = wasi::clocks::monotonic_clock::subscribe_duration(120_000_000);
+            // Brief non-busy sleep via WASI monotonic pollable (200ms)
+            let p = wasi::clocks::monotonic_clock::subscribe_duration(200_000_000);
             p.block();
         }
-        return Err("timed out waiting for private vineyardd node over WebSocket".into());
+        return Err("search took longer than gateway timeout — please retry (results are now cached in your node's DHT)".into());
     }
 
     Err(format!(

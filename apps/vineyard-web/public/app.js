@@ -332,6 +332,8 @@ function updateAccountUI() {
 
   $("personal-url-signed-out")?.classList.toggle("hidden", Boolean(state.user));
   $("personal-url-signed-in")?.classList.toggle("hidden", !state.user);
+  $("mcp-signed-out")?.classList.toggle("hidden", Boolean(state.user));
+  $("mcp-signed-in")?.classList.toggle("hidden", !state.user);
 }
 
 async function registerVineyardPasskey(username) {
@@ -897,9 +899,22 @@ function closeInstallModal() {
 }
 
 // --- Settings & Nodes Modal ---
-function openModal() {
+function selectSettingsTab(tabName = "general") {
+  document.querySelectorAll(".settings-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  ["general", "node", "mcp"].forEach((t) => {
+    $(`tab-${t}`)?.classList.toggle("hidden", t !== tabName);
+  });
+}
+
+function openModal(tabName = "general") {
   updateAccountUI();
   renderNodesList();
+  selectSettingsTab(tabName);
+  if ($("mcp-endpoint-url")) {
+    $("mcp-endpoint-url").textContent = `${window.location.origin}/mcp`;
+  }
   $("node-modal").classList.remove("hidden");
   if (state.user) {
     syncLinkedNodesFromAccount();
@@ -932,13 +947,13 @@ function renderNodesList() {
     el.className = `node-item${isActive ? " active" : ""}`;
     el.innerHTML = `
       <div class="node-item-info">
-        <strong>${escapeHtml(node.label)}${isActive ? " (Active)" : ""}</strong>
+        <strong>${escapeHtml(node.label)}</strong>
         <small>${escapeHtml(sub)}</small>
       </div>
       <div class="node-item-actions">
-        ${!isActive ? `<button type="button" class="btn btn-sm btn-secondary" data-act="use">Use</button>` : ""}
+        ${isActive ? `<span class="active-check">Active</span>` : `<button type="button" class="btn btn-sm btn-secondary" data-act="use">Use</button>`}
         ${!node.builtin && node.kind !== "outbound" && node.authMethod === "passkey" ? `<button type="button" class="btn btn-sm btn-primary" data-act="unlock">Unlock</button>` : ""}
-        ${!node.builtin && !node.ephemeralSearchNode ? `<button type="button" class="btn btn-sm btn-secondary" data-act="remove">Unlink</button>` : ""}
+        ${!node.builtin && !node.ephemeralSearchNode ? `<button type="button" class="btn btn-sm btn-secondary" data-act="remove">Remove</button>` : ""}
       </div>
     `;
     el.querySelector('[data-act="use"]')?.addEventListener("click", async () => {
@@ -1050,7 +1065,38 @@ async function init() {
   });
   $("btn-install-node")?.addEventListener("click", () => {
     closeInstallMenu();
-    openModal();
+    openModal("node");
+  });
+
+  // Settings modal tabs & compact node installer switcher
+  document.querySelectorAll(".settings-tab").forEach((tab) => {
+    tab.addEventListener("click", () => selectSettingsTab(tab.dataset.tab));
+  });
+
+  const nodeInstallCmds = () => ({
+    brew: "brew install grexie/tap/vineyardd",
+    sh: `curl -fsSL ${window.location.origin}/install.sh | sh`,
+    ps1: `irm ${window.location.origin}/install.ps1 | iex`,
+  });
+  let selectedInstallKind = "brew";
+  document.querySelectorAll(".mini-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedInstallKind = btn.dataset.install || "brew";
+      document.querySelectorAll(".mini-tab").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      const pre = $("node-install-pre");
+      if (pre) pre.textContent = nodeInstallCmds()[selectedInstallKind];
+    });
+  });
+  $("btn-copy-node-install")?.addEventListener("click", () => {
+    copyTextWithFeedback(nodeInstallCmds()[selectedInstallKind], $("btn-copy-node-install"));
+  });
+  $("btn-copy-mcp-url")?.addEventListener("click", () => {
+    copyTextWithFeedback(`${window.location.origin}/mcp`, $("btn-copy-mcp-url"));
+  });
+  $("btn-mcp-signin")?.addEventListener("click", async () => {
+    await loginVineyardPasskey();
   });
   $("btn-close-install").addEventListener("click", closeInstallModal);
   $("install-modal").addEventListener("click", (e) => {
@@ -1146,9 +1192,9 @@ async function init() {
     });
   });
 
-  $("btn-open-nodes").addEventListener("click", openModal);
-  $("btn-passkey-account").addEventListener("click", openModal);
-  $("btn-home-settings").addEventListener("click", openModal);
+  $("btn-open-nodes").addEventListener("click", () => openModal("general"));
+  $("btn-passkey-account").addEventListener("click", () => openModal("node"));
+  $("btn-home-settings").addEventListener("click", () => openModal("general"));
   $("btn-close-modal").addEventListener("click", closeModal);
   $("node-modal").addEventListener("click", (e) => {
     if (e.target === $("node-modal")) closeModal();
@@ -1167,31 +1213,6 @@ async function init() {
     if (state.lastPasskeyCommand) {
       copyTextWithFeedback(state.lastPasskeyCommand, $("btn-copy-cmd"));
     }
-  });
-
-  $("btn-copy-brew")?.addEventListener("click", () => {
-    copyTextWithFeedback("brew install grexie/tap/vineyardd", $("btn-copy-brew"));
-  });
-  $("btn-copy-brew-out")?.addEventListener("click", () => {
-    copyTextWithFeedback("brew install grexie/tap/vineyardd", $("btn-copy-brew-out"));
-  });
-  $("btn-copy-install-sh")?.addEventListener("click", () => {
-    copyTextWithFeedback(
-      `curl -fsSL ${window.location.origin}/install.sh | sh`,
-      $("btn-copy-install-sh")
-    );
-  });
-  $("btn-copy-install-sh-out")?.addEventListener("click", () => {
-    copyTextWithFeedback(
-      `curl -fsSL ${window.location.origin}/install.sh | sh`,
-      $("btn-copy-install-sh-out")
-    );
-  });
-  $("btn-copy-install-ps1")?.addEventListener("click", () => {
-    copyTextWithFeedback(
-      `irm ${window.location.origin}/install.ps1 | iex`,
-      $("btn-copy-install-ps1")
-    );
   });
 
   $("new-node-auth").addEventListener("change", () => {
