@@ -258,6 +258,17 @@ async fn handle_http(
             },
             Err(msg) => error_response(StatusCode::BAD_REQUEST, &msg),
         },
+        (&Method::GET, "/v1/auth/me") => {
+            let authed = state.auth.authorize_bearer(auth_header.as_deref());
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "authenticated": authed,
+                    "auth_required": state.auth.requires_auth(),
+                    "hosted_low_cost": state.hosted_low_cost,
+                }),
+            )
+        }
         (&Method::POST, "/v1/dht/rpc") => match read_json::<DhtRpcRequest>(req).await {
             Ok(rpc) => {
                 let reply = state.node.dht().handle_rpc(rpc);
@@ -455,7 +466,7 @@ fn print_usage() {
            --light                         Lightweight node (discovery/verification without hosting shards)\n\
            --rate-limit <N>                Max requests per minute per client IP\n\
            --api-token <TOKEN>             Static bearer token for pinotd -> vineyardd auth\n\
-           --passkey <CRED_ID:PUBKEY_HEX>  Register authorized Ed25519 Passkey credential\n\
+           --passkey <CRED_ID:PUBKEY_HEX>  Register authorized ES256/Ed25519 Passkey credential\n\
            --allow-origin <ORIGIN>         Allow browser CORS origin (e.g. https://vineyard.grexie.com)\n\
          \n\
          LOCAL PLUGGABLE PROVIDERS (credentials stay strictly on this host):\n\

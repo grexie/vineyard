@@ -371,7 +371,7 @@ struct SandboxExtractorInput<'a> {
 pub struct SolidVerifier {
     cfg: VerifierConfig,
     sandbox_supervisor: Supervisor,
-    extractor_wasm: Arc<Vec<u8>>,
+    compiled_extractor: solid_core::ComponentSource,
     fetcher: Arc<dyn PageFetcher>,
 }
 
@@ -396,6 +396,16 @@ impl SolidVerifier {
 
         let engine = SolidEngine::new(metering)
             .map_err(|e| VineyardError::SandboxError(format!("SolidEngine init failed: {e}")))?;
+        let wasm_bytes = cfg
+            .custom_extractor_wasm
+            .as_deref()
+            .unwrap_or(EMBEDDED_EXTRACTOR_WASM);
+        // Compile the WASI Preview 2 component ONCE per verifier so per-page sandboxing runs in ~1-3ms
+        // without repeating Cranelift JIT compilation.
+        let compiled = engine
+            .compile_component(wasm_bytes)
+            .map_err(|e| VineyardError::SandboxError(format!("extractor compile failed: {e}")))?;
+
         let root = Supervisor::new_root(engine);
         let mut ceiling = CapabilityCeiling::sandboxed();
         ceiling.max_fuel = Some(cfg.fuel_per_document);
@@ -405,15 +415,10 @@ impl SolidVerifier {
             .child_supervisor(ceiling)
             .map_err(|e| VineyardError::SandboxError(format!("child_supervisor failed: {e}")))?;
 
-        let wasm_bytes = cfg
-            .custom_extractor_wasm
-            .clone()
-            .unwrap_or_else(|| EMBEDDED_EXTRACTOR_WASM.to_vec());
-
         Ok(Self {
             cfg,
             sandbox_supervisor,
-            extractor_wasm: Arc::new(wasm_bytes),
+            compiled_extractor: solid_core::ComponentSource::Compiled(compiled),
             fetcher,
         })
     }
@@ -450,7 +455,7 @@ impl SolidVerifier {
         let mem_fs = Arc::new(MemFs::new());
         mem_fs.insert_file("input.json", input_bytes);
 
-        let mut spec = WorkerSpec::from_bytes((*self.extractor_wasm).clone())
+        let mut spec = WorkerSpec::from_bytes(Vec::new())
             .with_fs_policy(FsPolicy::MountTable(vec![MountEntry::new(
                 "/work",
                 mem_fs.clone(),
@@ -460,6 +465,7 @@ impl SolidVerifier {
             .with_fuel(self.cfg.fuel_per_document)
             .with_timeout(self.cfg.sandbox_timeout)
             .with_capture_stdio(true);
+        spec.component = self.compiled_extractor.clone();
         spec.max_memory_bytes = Some(self.cfg.max_memory_bytes);
 
         let report = self

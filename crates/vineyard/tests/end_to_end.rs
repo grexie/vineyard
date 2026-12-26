@@ -417,9 +417,61 @@ fn passkey_webauthn_challenge_response_authenticates_self_hosted_vineyardd() {
             authenticator_data_b64url: Some(URL_SAFE_NO_PAD.encode(&auth_data)),
             client_data_json_b64url: Some(URL_SAFE_NO_PAD.encode(client_data_json.as_bytes())),
             signature_hex: sig_hex,
+            signature_b64url: None,
         })
         .unwrap();
 
     assert!(auth.authorize_bearer(Some(&format!("Bearer {}", session.token))));
     assert!(!auth.authorize_bearer(Some("Bearer invalid_token")));
+}
+
+#[test]
+fn passkey_webauthn_es256_p256_browser_assertion_authenticates_vineyardd() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+        .unwrap();
+    let pubkey_hex = format!("es256:{}", hex::encode(kp.public_key().as_ref()));
+
+    let mut cfg = AuthConfig::open_local();
+    cfg.require_auth = true;
+    cfg.passkeys.push(PasskeyCredential {
+        credential_id: "cred-touchid-p256".into(),
+        public_key_hex: pubkey_hex,
+        label: "Touch ID ES256".into(),
+    });
+
+    let auth = AuthManager::new(cfg);
+    let challenge = auth.create_challenge();
+
+    let client_data_json = serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": challenge.challenge_b64url,
+        "origin": "https://vineyard.grexie.com",
+    })
+    .to_string();
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(&sha256_bytes(b"vineyard.grexie.com"));
+    auth_data.push(0x05); // UP | UV
+    auth_data.extend_from_slice(&2u32.to_be_bytes());
+
+    let mut signed_msg = auth_data.clone();
+    signed_msg.extend_from_slice(&sha256_bytes(client_data_json.as_bytes()));
+    let sig = kp.sign(&rng, &signed_msg).unwrap();
+
+    let session = auth
+        .verify_passkey(&VerifyPasskeyRequest {
+            challenge_id: challenge.challenge_id,
+            credential_id: "cred-touchid-p256".into(),
+            authenticator_data_b64url: Some(URL_SAFE_NO_PAD.encode(&auth_data)),
+            client_data_json_b64url: Some(URL_SAFE_NO_PAD.encode(client_data_json.as_bytes())),
+            signature_hex: String::new(),
+            signature_b64url: Some(URL_SAFE_NO_PAD.encode(sig.as_ref())),
+        })
+        .unwrap();
+
+    assert!(auth.authorize_bearer(Some(&format!("Bearer {}", session.token))));
 }

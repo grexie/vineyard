@@ -8,6 +8,7 @@ members = [
 ]
 exclude = [
     "crates/vineyard-extractor-wasm",
+    "apps/vineyard-web",
 ]
 
 [workspace.package]
@@ -45,6 +46,7 @@ tracing = "0.1"
 sha2 = "0.10"
 blake3 = "1.8"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+ring = "0.17"
 hex = "0.4"
 base64 = "0.22"
 

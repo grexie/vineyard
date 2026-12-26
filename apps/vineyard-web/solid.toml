@@ -1,0 +1,15 @@
+[app]
+name = "vineyard-web"
+entry = "vineyard-web.solid"
+mode = "cli"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 25_000_000
+epoch_interval_ms = 10
+max_memory_bytes = 16_777_216
+
+[embed]
+mounts = [
+  { source = "public/", target = "/public", readonly = true },
+]

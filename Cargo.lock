@@ -1940,6 +1940,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

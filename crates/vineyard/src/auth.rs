@@ -1,6 +1,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -9,11 +10,27 @@ use vineyard_core::crypto::sha256_bytes;
 use vineyard_core::record::now_unix_secs;
 use vineyard_core::{NodeIdentity, Result, VineyardError};
 
-/// Registered Passkey / WebAuthn Ed25519 credential authorized to access a self-hosted `vineyardd`.
+/// Supported Passkey / WebAuthn public key algorithms.
+///
+/// - `es256`: ECDSA P-256 / SHA-256 (COSE alg `-7`) — universally supported by Touch ID,
+///   Face ID, Windows Hello, iCloud Keychain, Chrome, Safari, and Firefox.
+/// - `ed25519`: EdDSA Ed25519 (COSE alg `-8`) — compact keys for CLI/hardware authenticators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PasskeyAlgorithm {
+    Es256,
+    Ed25519,
+}
+
+/// Registered Passkey / WebAuthn credential authorized to access a self-hosted `vineyardd`.
+///
+/// `public_key_hex` accepts:
+/// - `es256:<hex>` (65-byte uncompressed SEC1 `04||X||Y` OR 91-byte browser `getPublicKey()` SPKI DER)
+/// - `ed25519:<hex>` (32-byte raw Ed25519 key OR 44-byte SPKI DER)
+/// - bare hex (auto-detected by byte length: 32/44 -> Ed25519, 65/91 -> ES256 P-256)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PasskeyCredential {
     pub credential_id: String,
-    /// Lowercase hex 32-byte Ed25519 public key (COSE alg `-8` / EdDSA).
     pub public_key_hex: String,
     pub label: String,
 }
@@ -40,10 +57,13 @@ impl AuthConfig {
         Self {
             allowed_rp_ids: vec![
                 "localhost".into(),
+                "127.0.0.1".into(),
                 "vineyard.grexie.com".into(),
                 "pinot.grexie.com".into(),
             ],
             allowed_origins: vec![
+                "http://localhost:8080".into(),
+                "http://127.0.0.1:8080".into(),
                 "http://localhost:3000".into(),
                 "https://vineyard.grexie.com".into(),
                 "https://pinot.grexie.com".into(),
@@ -63,12 +83,14 @@ pub struct AuthChallenge {
     pub challenge_b64url: String,
     pub expires_at: u64,
     pub allowed_rp_ids: Vec<String>,
+    pub allow_credential_ids: Vec<String>,
 }
 
 /// Assertion payload submitted to `POST /v1/auth/verify`.
 ///
-/// Supports standard WebAuthn assertion envelopes (`authenticator_data_b64url` + `client_data_json_b64url`
-/// + `signature_hex`) as well as direct Ed25519 challenge signatures for CLI/`pinotd` clients.
+/// Accepts standard browser WebAuthn assertions (`authenticator_data_b64url`,
+/// `client_data_json_b64url`, and either `signature_b64url` or `signature_hex`),
+/// as well as direct Ed25519 challenge signatures for CLI/`pinotd` clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyPasskeyRequest {
     pub challenge_id: String,
@@ -79,9 +101,12 @@ pub struct VerifyPasskeyRequest {
     /// Optional base64url WebAuthn `clientDataJSON` bytes.
     #[serde(default)]
     pub client_data_json_b64url: Option<String>,
-    /// Lowercase hex 64-byte Ed25519 signature over either `authenticatorData || sha256(clientDataJSON)`
-    /// (WebAuthn mode) or raw `challenge_bytes` (direct Ed25519 mode).
+    /// Lowercase hex signature bytes (Ed25519 64-byte raw or ES256 ASN.1 DER).
+    #[serde(default)]
     pub signature_hex: String,
+    /// Optional base64url signature bytes (native browser `assertion.response.signature`).
+    #[serde(default)]
+    pub signature_b64url: Option<String>,
 }
 
 /// Short-lived bearer session returned after Passkey verification.
@@ -98,7 +123,8 @@ struct PendingChallenge {
     expires_at: u64,
 }
 
-/// Manages Passkey challenge-response login and signed bearer session verification for `vineyardd`.
+/// Manages Passkey (WebAuthn ES256 + Ed25519) challenge-response login and signed bearer
+/// session verification for `vineyardd`.
 pub struct AuthManager {
     cfg: AuthConfig,
     session_secret: [u8; 32],
@@ -146,10 +172,16 @@ impl AuthManager {
             challenge_b64url,
             expires_at,
             allowed_rp_ids: self.cfg.allowed_rp_ids.clone(),
+            allow_credential_ids: self
+                .cfg
+                .passkeys
+                .iter()
+                .map(|c| c.credential_id.clone())
+                .collect(),
         }
     }
 
-    /// Verify a Passkey / Ed25519 assertion against a pending challenge and mint a bearer session.
+    /// Verify a WebAuthn ES256 or Ed25519 Passkey assertion against a pending challenge and mint a session.
     pub fn verify_passkey(&self, req: &VerifyPasskeyRequest) -> Result<AuthSession> {
         let now = now_unix_secs();
         let pending = {
@@ -166,20 +198,21 @@ impl AuthManager {
             .find(|c| c.credential_id == req.credential_id)
             .ok_or_else(|| VineyardError::CryptoError("unknown passkey credential_id".into()))?;
 
-        let pub_bytes = hex::decode(&cred.public_key_hex)
-            .map_err(|e| VineyardError::CryptoError(format!("invalid passkey pubkey hex: {e}")))?;
-        let pub_arr: [u8; 32] = pub_bytes
-            .try_into()
-            .map_err(|_| VineyardError::CryptoError("passkey pubkey must be 32 bytes".into()))?;
-        let verifying_key = VerifyingKey::from_bytes(&pub_arr)
-            .map_err(|e| VineyardError::CryptoError(format!("invalid Ed25519 key: {e}")))?;
+        let (alg, raw_pubkey) = parse_passkey_public_key(&cred.public_key_hex)?;
 
-        let sig_bytes = hex::decode(&req.signature_hex)
-            .map_err(|e| VineyardError::CryptoError(format!("invalid signature hex: {e}")))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| VineyardError::CryptoError("signature must be 64 bytes".into()))?;
-        let signature = Signature::from_bytes(&sig_arr);
+        let sig_bytes = if let Some(ref b64) = req.signature_b64url {
+            if !b64.trim().is_empty() {
+                URL_SAFE_NO_PAD
+                    .decode(b64.trim())
+                    .map_err(|e| VineyardError::CryptoError(format!("invalid signature_b64url: {e}")))?
+            } else {
+                hex::decode(req.signature_hex.trim())
+                    .map_err(|e| VineyardError::CryptoError(format!("invalid signature hex: {e}")))?
+            }
+        } else {
+            hex::decode(req.signature_hex.trim())
+                .map_err(|e| VineyardError::CryptoError(format!("invalid signature hex: {e}")))?
+        };
 
         let expected_b64 = URL_SAFE_NO_PAD.encode(pending.raw_bytes);
         let signed_payload = match (&req.authenticator_data_b64url, &req.client_data_json_b64url) {
@@ -210,7 +243,6 @@ impl AuthManager {
                         )));
                     }
                 }
-                // Verify RP ID hash in authenticatorData[0..32] if allowed_rp_ids is configured
                 if auth_data.len() < 37 {
                     return Err(VineyardError::CryptoError(
                         "authenticatorData too short".into(),
@@ -250,9 +282,31 @@ impl AuthManager {
             }
         };
 
-        verifying_key
-            .verify(&signed_payload, &signature)
-            .map_err(|e| VineyardError::CryptoError(format!("passkey signature invalid: {e}")))?;
+        match alg {
+            PasskeyAlgorithm::Ed25519 => {
+                let pub_arr: [u8; 32] = raw_pubkey.try_into().map_err(|_| {
+                    VineyardError::CryptoError("Ed25519 public key must be 32 bytes".into())
+                })?;
+                let verifying_key = VerifyingKey::from_bytes(&pub_arr).map_err(|e| {
+                    VineyardError::CryptoError(format!("invalid Ed25519 key: {e}"))
+                })?;
+                let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+                    VineyardError::CryptoError("Ed25519 signature must be 64 bytes".into())
+                })?;
+                let signature = Signature::from_bytes(&sig_arr);
+                verifying_key
+                    .verify(&signed_payload, &signature)
+                    .map_err(|e| {
+                        VineyardError::CryptoError(format!("Ed25519 passkey signature invalid: {e}"))
+                    })?;
+            }
+            PasskeyAlgorithm::Es256 => {
+                let pub_key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &raw_pubkey);
+                pub_key.verify(&signed_payload, &sig_bytes).map_err(|_| {
+                    VineyardError::CryptoError("ES256 (P-256) passkey signature invalid".into())
+                })?;
+            }
+        }
 
         let ttl = if self.cfg.session_ttl_secs == 0 {
             3600
@@ -304,6 +358,51 @@ impl AuthManager {
     }
 }
 
+/// Parse a Passkey public key encoded as hex (with optional `es256:` or `ed25519:` prefix).
+/// Automatically unwraps standard X.509 SubjectPublicKeyInfo (SPKI) DER headers returned by
+/// browsers' `AuthenticatorAttestationResponse.getPublicKey()`.
+fn parse_passkey_public_key(spec: &str) -> Result<(PasskeyAlgorithm, Vec<u8>)> {
+    let trimmed = spec.trim();
+    let (explicit_alg, hex_part) = if let Some(rest) = trimmed.strip_prefix("es256:") {
+        (Some(PasskeyAlgorithm::Es256), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ed25519:") {
+        (Some(PasskeyAlgorithm::Ed25519), rest)
+    } else {
+        (None, trimmed)
+    };
+
+    let raw = hex::decode(hex_part)
+        .map_err(|e| VineyardError::CryptoError(format!("invalid passkey public key hex: {e}")))?;
+
+    // Standard X.509 SPKI prefix for P-256 uncompressed public key (26 bytes + 65 bytes = 91 bytes)
+    const P256_SPKI_PREFIX: &[u8] = &[
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    // Standard X.509 SPKI prefix for Ed25519 public key (12 bytes + 32 bytes = 44 bytes)
+    const ED25519_SPKI_PREFIX: &[u8] = &[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+
+    if raw.len() == 91 && raw.starts_with(P256_SPKI_PREFIX) {
+        return Ok((PasskeyAlgorithm::Es256, raw[26..].to_vec()));
+    }
+    if raw.len() == 65 && raw[0] == 0x04 {
+        return Ok((PasskeyAlgorithm::Es256, raw));
+    }
+    if raw.len() == 44 && raw.starts_with(ED25519_SPKI_PREFIX) {
+        return Ok((PasskeyAlgorithm::Ed25519, raw[12..].to_vec()));
+    }
+    if raw.len() == 32 && explicit_alg != Some(PasskeyAlgorithm::Es256) {
+        return Ok((PasskeyAlgorithm::Ed25519, raw));
+    }
+
+    Err(VineyardError::CryptoError(format!(
+        "unsupported passkey public key format ({} bytes; expected 32/44B Ed25519 or 65/91B ES256 P-256)",
+        raw.len()
+    )))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -337,7 +436,6 @@ impl RateLimiter {
         }
         let now = now_unix_secs();
         let mut map = self.windows.lock().expect("ratelimit lock");
-        // Keep map bounded under high-cardinality traffic
         if map.len() > 10_000 {
             map.retain(|_, ts| {
                 ts.retain(|&t| now.saturating_sub(t) < 60);

@@ -1,0 +1,22 @@
+[package]
+name = "vineyard-web"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Solid WASI Preview 2 frontend for vineyard.grexie.com with Passkey sign-in and self-hosted vineyardd linking"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1.0"
+wasi = "0.14"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
