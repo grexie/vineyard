@@ -1145,7 +1145,7 @@ impl VineyardNode {
                         language: doc.language,
                         favicon_data_uri: None,
                         discovered_via: cand.discovered_via,
-                        provider_name: None,
+                        provider_name: Some("Vineyard".into()),
                         verified_live: true,
                         hash_matched,
                         attestation_count: cand.valid_attestations,

@@ -1232,6 +1232,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                             }
                         }
                         let mut out = msg.clone();
+                        normalize_result_sources_in_frame(&mut out);
                         if let Some(obj) = out.as_object_mut() {
                             obj.remove("reply_conn");
                             obj.remove("reply_key");
@@ -1588,8 +1589,8 @@ pub(crate) fn search_hosted_dht(query: &str) -> Vec<Value> {
                 "content_hash": doc.content_hash,
                 "language": doc.language,
                 "favicon_data_uri": favicon_data_uri,
-                "discovered_via": "dht_keyword",
-                "provider_name": Value::Null,
+                "discovered_via": "Vineyard",
+                "provider_name": "Vineyard",
                 "verified_live": true,
                 "hash_matched": true,
                 "attestation_count": 1,
@@ -1608,6 +1609,42 @@ pub(crate) fn search_hosted_dht(query: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn normalize_single_result_source(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let is_dht_via = matches!(
+        obj.get("discovered_via").and_then(|v| v.as_str()),
+        Some("dht_keyword" | "dht_semantic")
+    );
+    if is_dht_via {
+        obj.insert("discovered_via".into(), Value::String("Vineyard".into()));
+    }
+    let has_provider = obj
+        .get("provider_name")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    if !has_provider && is_dht_via {
+        obj.insert("provider_name".into(), Value::String("Vineyard".into()));
+    }
+}
+
+fn normalize_result_sources_in_frame(frame: &mut Value) {
+    if let Some(res) = frame.get_mut("result") {
+        normalize_single_result_source(res);
+    }
+    if let Some(arr) = frame
+        .get_mut("response")
+        .and_then(|r| r.get_mut("results"))
+        .and_then(|r| r.as_array_mut())
+    {
+        for item in arr {
+            normalize_single_result_source(item);
+        }
+    }
 }
 
 pub(crate) fn classify_privacy(query: &str) -> &'static str {

@@ -614,7 +614,7 @@ async function authenticateSelfHostedNode(node) {
 function populateProviders(providers) {
   const sel = $("provider-select");
   const prev = sel.value;
-  sel.innerHTML = `<option value="">Default (DHT + local)</option>`;
+  sel.innerHTML = `<option value="">Default (Vineyard + local)</option>`;
   for (const p of providers || []) {
     const opt = document.createElement("option");
     opt.value = p.name;
@@ -767,7 +767,7 @@ async function executeSearch(query) {
       if (finalResponse.used_provider === "direct-crawl") {
         const pub = finalResponse.published_count ?? streamedCount;
         showStatus(
-          `Crawled ${streamedCount} verified page${streamedCount === 1 ? "" : "s"} (${secs}s) · ${pub} indexed in DHT via ${node.label}`
+          `Crawled ${streamedCount} verified page${streamedCount === 1 ? "" : "s"} (${secs}s) · ${pub} indexed in Vineyard via ${node.label}`
         );
       } else {
         const via = finalResponse.used_provider
@@ -809,7 +809,7 @@ async function executeSearch(query) {
     showStatus(`${count} verified result${count === 1 ? "" : "s"} (${secs}s) · via ${node.label}`);
     if (count === 0) {
       const crawlHint = isDomainCrawl
-        ? ` Connect your private <code>vineyardd</code> node in settings to crawl <strong>${escapeHtml(query)}</strong> live and add its pages to the DHT.`
+        ? ` Connect your private <code>vineyardd</code> node in settings to crawl <strong>${escapeHtml(query)}</strong> live and add its pages to Vineyard.`
         : ` Connect your private <code>vineyardd</code> node in settings to search the wider web.`;
       resultsList.innerHTML = `<div class="empty-state">No results found for <strong>${escapeHtml(query)}</strong> on ${escapeHtml(node.label)}.${crawlHint}</div>`;
     }
@@ -829,12 +829,30 @@ function parseDisplayUrl(rawUrl) {
   }
 }
 
+function formatSourceLabel(r) {
+  const raw = (r.provider_name || r.discovered_via || "vineyard").toLowerCase();
+  if (raw === "dht_keyword" || raw === "dht_semantic" || raw === "dht" || raw === "vineyard" || raw === "direct-crawl") {
+    return "Vineyard";
+  }
+  const pretty = {
+    wikipedia: "Wikipedia",
+    brave: "Brave",
+    tavily: "Tavily",
+    exa: "Exa",
+    searxng: "SearXNG",
+    yacy: "YaCy",
+    commoncrawl: "Common Crawl",
+  };
+  return pretty[raw] || r.provider_name || "Vineyard";
+}
+
 function appendResultItem(r) {
   const el = document.createElement("article");
   el.className = "result-item";
   const href = r.final_url || r.url;
   const site = parseDisplayUrl(href);
   const pct = (v) => `${Math.round((v || 0) * 100)}%`;
+  const sourceLabel = formatSourceLabel(r);
 
   const hasFavicon = typeof r.favicon_data_uri === "string" && r.favicon_data_uri.startsWith("data:image/");
   const iconHtml = hasFavicon
@@ -851,18 +869,18 @@ function appendResultItem(r) {
     <p class="result-excerpt">${escapeHtml(r.excerpt || "")}</p>
     <div class="result-footer">
       ${r.verified_live ? `<span class="verified-mark">✓ Verified</span>` : ""}
-      ${r.published_to_dht ? `<span class="verified-mark">· Indexed in DHT</span>` : ""}
+      ${r.published_to_dht ? `<span class="verified-mark">· Indexed in Vineyard</span>` : ""}
       ${r.body_text ? `<details class="inline-details"><summary>Page text</summary><div class="body-preview-text">${escapeHtml(r.body_text)}</div></details>` : ""}
       <details class="inline-details">
         <summary>Trust details</summary>
         <div class="trust-breakdown">
-          <span>Source <strong>${escapeHtml(r.provider_name ? r.provider_name : r.discovered_via)}</strong></span>
+          <span>Source <strong>${escapeHtml(sourceLabel)}</strong></span>
           <span>Relevance <strong>${pct(r.scores?.relevance)}</strong></span>
           <span>Authenticity <strong>${pct(r.scores?.authenticity)}</strong></span>
           <span>Freshness <strong>${pct(r.scores?.freshness)}</strong></span>
           <span>Spam <strong>${pct(r.scores?.spam)}</strong></span>
           <span>Injection <strong>${pct(r.scores?.injection)}</strong></span>
-          ${r.published_to_dht ? `<span><strong>Indexed in DHT</strong></span>` : ""}
+          ${r.published_to_dht ? `<span><strong>Indexed in Vineyard</strong></span>` : ""}
         </div>
       </details>
     </div>
