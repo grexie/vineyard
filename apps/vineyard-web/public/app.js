@@ -128,7 +128,7 @@ function updateAccountUI() {
     $("signed-in-handle").textContent = `Signed in as @${state.user.username}`;
 
     if (state.user.credential_id && state.user.public_key_hex) {
-      const cmd = `vineyardd --bind 0.0.0.0:7432 \\\n  --passkey "${state.user.credential_id}:${state.user.public_key_hex}" \\\n  --allow-origin "${window.location.origin}"`;
+      const cmd = `vineyardd --connect "${window.location.origin}" \\\n  --name "sentinel" \\\n  --passkey "${state.user.credential_id}:${state.user.public_key_hex}"`;
       state.lastPasskeyCommand = cmd;
       $("passkey-cmd").textContent = cmd;
       $("account-passkey-cmd-wrap").classList.remove("hidden");
@@ -278,14 +278,26 @@ async function syncLinkedNodesFromAccount() {
       label: n.label,
       url: n.url,
       authMethod: n.auth_method || "passkey",
+      kind: n.kind || "direct",
+      online: Boolean(n.online),
+      dhtStats: n.dht_stats || null,
+      providers: n.providers || [],
       synced: true,
     }));
     const localOnly = state.nodes.filter(
-      (n) => !n.builtin && !remote.some((r) => r.url === n.url)
+      (n) => !n.builtin && !remote.some((r) => r.id === n.id || r.url === n.url)
     );
     state.nodes = [hostedNode(), ...remote, ...localOnly];
+    // Auto-select an online outbound private node if user hasn't picked another custom node
+    if (state.activeNodeId === HOSTED_NODE_ID) {
+      const onlinePrivate = remote.find((r) => r.kind === "outbound" && r.online);
+      if (onlinePrivate) {
+        state.activeNodeId = onlinePrivate.id;
+      }
+    }
     saveLocalNodes();
     renderNodesList();
+    await refreshActiveNodeStatus();
   } catch {}
 }
 
@@ -357,7 +369,35 @@ async function refreshActiveNodeStatus() {
   label.textContent = node.label;
   $("chip-endpoint").textContent = node.builtin
     ? "Node: Vineyard Public DHT"
-    : `Node: ${node.url}`;
+    : node.kind === "outbound"
+      ? `Node: ${node.label} (Private Outbound Link)`
+      : `Node: ${node.url}`;
+
+  // Outbound-linked private node: telemetry comes from synced heartbeat via vineyard.grexie.com!
+  if (node.kind === "outbound") {
+    dot.className = node.online ? "dot ok" : "dot err";
+    if (node.dhtStats) {
+      $("chip-dht").textContent = `DHT: ${node.dhtStats.known_peers || 0} peer(s) · ${node.dhtStats.stored_documents || 0} docs`;
+    } else {
+      $("chip-dht").textContent = node.online ? "DHT: online" : "DHT: node offline";
+    }
+    const providers = node.providers || [];
+    $("chip-providers").textContent =
+      providers.length > 0
+        ? `Local providers: ${providers.map((p) => p.name).join(", ")}`
+        : "Providers: DHT-only";
+    const sel = $("provider-select");
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">Auto fallback</option>`;
+    for (const p of providers) {
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = p.name;
+      sel.appendChild(opt);
+    }
+    sel.value = prev;
+    return;
+  }
 
   try {
     const healthResp = await fetch(`${node.url}/health`);
@@ -431,6 +471,61 @@ async function executeSearch(query) {
   };
 
   try {
+    // Outbound-linked private node: dispatch ephemeral job via vineyard.grexie.com relay
+    if (node.kind === "outbound") {
+      showStatus(`Dispatching encrypted search to private node ${node.label}...`);
+      const enqResp = await fetch(`/v1/nodes/${encodeURIComponent(node.id)}/search`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const enqData = await enqResp.json();
+      if (!enqResp.ok) throw new Error(enqData.error || `HTTP ${enqResp.status}`);
+
+      let finalResponse = null;
+      const deadline = Date.now() + 25000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        const pollResp = await fetch(
+          `/v1/nodes/${encodeURIComponent(node.id)}/jobs/${encodeURIComponent(enqData.job_id)}`,
+          { credentials: "same-origin" }
+        );
+        const pollData = await pollResp.json();
+        if (!pollResp.ok) throw new Error(pollData.error || `HTTP ${pollResp.status}`);
+        if (pollData.status === "done") {
+          finalResponse = pollData.response;
+          break;
+        }
+        if (pollData.status === "error") {
+          throw new Error(pollData.error || "private node failed search");
+        }
+      }
+      if (!finalResponse) {
+        throw new Error(`Timed out waiting for ${node.label} to reply`);
+      }
+
+      for (const r of finalResponse.results || []) {
+        appendResultCard(r);
+      }
+      const parts = [
+        `${(finalResponse.results || []).length} Solid-verified result(s) from ${node.label}`,
+        `Privacy: ${finalResponse.privacy_class}`,
+        finalResponse.used_dht
+          ? `DHT candidates: ${finalResponse.dht_candidate_count}`
+          : "DHT bypassed",
+      ];
+      if (finalResponse.used_provider) parts.push(`Local provider: ${finalResponse.used_provider}`);
+      if (finalResponse.published_count > 0) {
+        parts.push(`Seeded ${finalResponse.published_count} public doc(s) to DHT`);
+      }
+      showStatus(parts.join(" · "));
+      if ((finalResponse.results || []).length === 0) {
+        resultsList.innerHTML = `<div class="result-card"><p class="result-excerpt">No verified results on ${escapeHtml(node.label)} yet. Configure a local provider (<code>TAVILY_API_KEY</code>, <code>BRAVE_API_KEY</code>, <code>EXA_API_KEY</code>, or <code>SEARXNG_URL</code>) on ${escapeHtml(node.label)} or bootstrap DHT peers to populate results.</p></div>`;
+      }
+      return;
+    }
+
     const resp = await fetch(`${node.url}/v1/search/stream`, {
       method: "POST",
       headers: nodeHeaders(node),
@@ -552,11 +647,11 @@ function renderNodesList() {
     el.innerHTML = `
       <div class="node-item-info">
         <strong>${escapeHtml(node.label)} ${isActive ? "(Active)" : ""}</strong>
-        <small>${node.builtin ? "Built-in low-cost DHT gateway" : `${escapeHtml(node.url)} · auth: ${escapeHtml(node.authMethod)}${hasTok ? " · unlocked" : ""}${node.synced ? " · synced" : ""}`}</small>
+        <small>${node.builtin ? "Built-in low-cost DHT gateway" : node.kind === "outbound" ? `Private outbound link · ${node.online ? "Online ✓" : "Offline"}` : `${escapeHtml(node.url)} · auth: ${escapeHtml(node.authMethod)}${hasTok ? " · unlocked" : ""}${node.synced ? " · synced" : ""}`}</small>
       </div>
       <div class="node-item-actions">
         ${!isActive ? `<button type="button" class="btn btn-sm btn-secondary" data-act="use">Use</button>` : ""}
-        ${!node.builtin && node.authMethod === "passkey" ? `<button type="button" class="btn btn-sm btn-primary" data-act="unlock">Unlock with Passkey</button>` : ""}
+        ${!node.builtin && node.kind !== "outbound" && node.authMethod === "passkey" ? `<button type="button" class="btn btn-sm btn-primary" data-act="unlock">Unlock with Passkey</button>` : ""}
         ${!node.builtin ? `<button type="button" class="btn btn-sm btn-secondary" data-act="remove">Unlink</button>` : ""}
       </div>
     `;

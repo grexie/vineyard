@@ -14,12 +14,16 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use url::Url;
 use vineyard::{
     AuthConfig, AuthManager, PasskeyCredential, RateLimiter, SearchOptions, VerifyPasskeyRequest,
     VineyardConfig, VineyardNode,
@@ -95,6 +99,11 @@ async fn main() -> anyhow::Result<()> {
     let mut light_mode = std::env::var("VINEYARD_LIGHT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let mut connect_hub = std::env::var("VINEYARD_CONNECT").ok().filter(|s| !s.trim().is_empty());
+    let mut node_name = std::env::var("VINEYARD_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "sentinel".into());
     let mut rate_limit_per_min: usize = if hosted_low_cost { 30 } else { 0 };
     let mut auth_cfg = AuthConfig::open_local();
     if let Ok(tok) = std::env::var("VINEYARD_API_TOKEN") {
@@ -155,6 +164,14 @@ async fn main() -> anyhow::Result<()> {
                 auth_cfg.allowed_origins.push(args[i + 1].clone());
                 i += 2;
             }
+            "--connect" if i + 1 < args.len() => {
+                connect_hub = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--name" if i + 1 < args.len() => {
+                node_name = args[i + 1].clone();
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -185,14 +202,29 @@ async fn main() -> anyhow::Result<()> {
         providers.len()
     );
 
+    let first_passkey = auth_cfg.passkeys.first().cloned();
     let allowed_origins = auth_cfg.allowed_origins.clone();
     let state = Arc::new(DaemonState {
-        node,
+        node: node.clone(),
         auth: Arc::new(AuthManager::new(auth_cfg)),
         rate_limiter: Arc::new(RateLimiter::new(rate_limit_per_min)),
         allowed_origins,
         hosted_low_cost,
     });
+
+    // If `--connect <HUB_URL>` is set (e.g. `https://vineyard.grexie.com`), establish an outbound
+    // reverse-link relay so private nodes behind NAT/Tailscale never need inbound ports exposed!
+    if let Some(hub_url) = connect_hub {
+        if let Some(pk) = first_passkey {
+            let relay_node = node.clone();
+            let relay_name = node_name.clone();
+            tokio::spawn(async move {
+                run_outbound_relay(hub_url, relay_name, pk, relay_node).await;
+            });
+        } else {
+            eprintln!("[vineyardd] --connect requires --passkey <CRED_ID:PUBKEY_HEX>");
+        }
+    }
 
     let listener = TcpListener::bind(&bind_addr).await?;
     loop {
@@ -467,6 +499,8 @@ fn print_usage() {
            --rate-limit <N>                Max requests per minute per client IP\n\
            --api-token <TOKEN>             Static bearer token for pinotd -> vineyardd auth\n\
            --passkey <CRED_ID:PUBKEY_HEX>  Register authorized ES256/Ed25519 Passkey credential\n\
+           --connect <HUB_URL>             Connect outbound to vineyard.grexie.com (no inbound ports)\n\
+           --name <NODE_NAME>              Node label advertised over --connect (default: sentinel)\n\
            --allow-origin <ORIGIN>         Allow browser CORS origin (e.g. https://vineyard.grexie.com)\n\
          \n\
          LOCAL PLUGGABLE PROVIDERS (credentials stay strictly on this host):\n\
@@ -478,6 +512,206 @@ fn print_usage() {
 }
 
 struct HyperIo<S>(S);
+
+/// Outbound reverse-link relay loop so a private `vineyardd` behind NAT/Tailscale connects
+/// outbound to `vineyard.grexie.com` (zero inbound ports exposed).
+async fn run_outbound_relay(
+    hub_url: String,
+    node_name: String,
+    passkey: PasskeyCredential,
+    node: Arc<VineyardNode>,
+) {
+    let hub = hub_url.trim_end_matches('/').to_string();
+    eprintln!("[vineyardd] outbound relay enabled -> {hub} (name='{node_name}')");
+
+    loop {
+        let reg_body = json!({
+            "name": node_name,
+            "credential_id": passkey.credential_id,
+            "public_key_hex": passkey.public_key_hex,
+            "dht_stats": node.dht_stats(),
+            "providers": node.list_providers(),
+        });
+
+        let relay_token = match relay_post_json(&format!("{hub}/v1/relay/register"), None, &reg_body).await {
+            Ok((200, val)) => match val["relay_token"].as_str() {
+                Some(tok) => {
+                    eprintln!(
+                        "[vineyardd] connected outbound to {hub} as '{}'",
+                        val["node_id"].as_str().unwrap_or(&node_name)
+                    );
+                    tok.to_string()
+                }
+                None => {
+                    eprintln!("[vineyardd] relay register missing token: {val}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            },
+            Ok((status, val)) => {
+                eprintln!("[vineyardd] relay register HTTP {status}: {val}");
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[vineyardd] relay register failed: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+
+        let mut last_hb = tokio::time::Instant::now();
+        loop {
+            // Periodic heartbeat with live DHT & provider telemetry
+            if last_hb.elapsed() >= Duration::from_secs(12) {
+                let hb = json!({
+                    "dht_stats": node.dht_stats(),
+                    "providers": node.list_providers(),
+                });
+                match relay_post_json(&format!("{hub}/v1/relay/heartbeat"), Some(&relay_token), &hb).await {
+                    Ok((200, _)) => last_hb = tokio::time::Instant::now(),
+                    Ok((401, _)) => break, // re-register
+                    _ => {}
+                }
+            }
+
+            // Poll for ephemeral search/verify jobs dispatched by the Passkey owner
+            match relay_post_json(&format!("{hub}/v1/relay/poll"), Some(&relay_token), &json!({})).await {
+                Ok((200, val)) => {
+                    if let Some(job) = val.get("job").filter(|j| !j.is_null()) {
+                        let job_id = job["job_id"].as_str().unwrap_or("").to_string();
+                        let op = job["op"].as_str().unwrap_or("search");
+                        let reply = match op {
+                            "search" => {
+                                let query = job["payload"]["query"].as_str().unwrap_or("");
+                                let opts: SearchOptions = serde_json::from_value(
+                                    job["payload"]["options"].clone(),
+                                )
+                                .unwrap_or_default();
+                                match node.search(query, opts).await {
+                                    Ok(resp) => json!({
+                                        "job_id": job_id,
+                                        "ok": true,
+                                        "response": resp,
+                                    }),
+                                    Err(e) => json!({
+                                        "job_id": job_id,
+                                        "ok": false,
+                                        "error": e.to_string(),
+                                    }),
+                                }
+                            }
+                            other => json!({
+                                "job_id": job_id,
+                                "ok": false,
+                                "error": format!("unsupported relay op '{other}'"),
+                            }),
+                        };
+                        let _ = relay_post_json(
+                            &format!("{hub}/v1/relay/respond"),
+                            Some(&relay_token),
+                            &reply,
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        continue;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
+                Ok((401, _)) => break, // re-register
+                Ok(_) => tokio::time::sleep(Duration::from_secs(3)).await,
+                Err(_) => tokio::time::sleep(Duration::from_secs(4)).await,
+            }
+        }
+    }
+}
+
+async fn relay_post_json(
+    full_url: &str,
+    bearer: Option<&str>,
+    body_val: &Value,
+) -> anyhow::Result<(u16, Value)> {
+    let parsed = Url::parse(full_url)?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("missing host"))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let mut uri = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        uri.push('?');
+        uri.push_str(q);
+    }
+    let authority = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let bytes = serde_json::to_vec(body_val)?;
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("host", authority)
+        .header("user-agent", "vineyardd-relay/0.1")
+        .header("content-type", "application/json");
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    let req = builder.body(Full::new(Bytes::from(bytes)))?;
+
+    let fut = async move {
+        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+        let (status, raw) = if scheme == "https" {
+            let tls_cfg = relay_tls_config()?;
+            let connector = TlsConnector::from(tls_cfg);
+            let sni = rustls::pki_types::ServerName::try_from(host)?;
+            let tls = connector.connect(sni, tcp).await?;
+            relay_http1(tls, req).await?
+        } else {
+            relay_http1(tcp, req).await?
+        };
+        let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+            json!({ "raw": String::from_utf8_lossy(&raw) })
+        });
+        Ok::<_, anyhow::Error>((status, parsed))
+    };
+
+    tokio::time::timeout(Duration::from_secs(12), fut).await?
+}
+
+async fn relay_http1<S>(stream: S, req: Request<Full<Bytes>>) -> anyhow::Result<(u16, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(HyperIo(stream)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender.send_request(req).await?;
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok((status, body.to_vec()))
+}
+
+fn relay_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    static CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let res = CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    });
+    res.clone().map_err(|e| anyhow::anyhow!(e))
+}
 
 impl<S: AsyncRead + Unpin> hyper::rt::Read for HyperIo<S> {
     fn poll_read(

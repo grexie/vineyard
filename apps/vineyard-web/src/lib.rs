@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use solid::db::store::{self as db, Item, KeyValue, QueryRequest};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,7 +52,19 @@ struct LinkedNode {
     label: String,
     url: String,
     auth_method: String,
+    #[serde(default = "default_direct_kind")]
+    kind: String, // "direct" | "outbound"
+    #[serde(default)]
+    last_seen_ms: u64,
+    #[serde(default)]
+    dht_stats: Option<Value>,
+    #[serde(default)]
+    providers: Vec<Value>,
     created_ms: u64,
+}
+
+fn default_direct_kind() -> String {
+    "direct".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -552,7 +564,25 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     send_error(response_out, 401, "passkey sign-in required");
                     return;
                 };
-                let nodes = load_user_nodes(&sess.user_id);
+                let now = now_ms();
+                let nodes: Vec<Value> = load_user_nodes(&sess.user_id)
+                    .into_iter()
+                    .map(|n| {
+                        let online = n.kind == "outbound" && now.saturating_sub(n.last_seen_ms) < 30_000;
+                        json!({
+                            "id": n.id,
+                            "label": n.label,
+                            "url": n.url,
+                            "auth_method": n.auth_method,
+                            "kind": n.kind,
+                            "online": online,
+                            "last_seen_ms": n.last_seen_ms,
+                            "dht_stats": n.dht_stats,
+                            "providers": n.providers,
+                            "created_ms": n.created_ms,
+                        })
+                    })
+                    .collect();
                 send_json(response_out, 200, &json!({ "nodes": nodes }), None);
             }
 
@@ -585,6 +615,10 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     label: req.label.trim().chars().take(64).collect(),
                     url,
                     auth_method: req.auth_method,
+                    kind: "direct".into(),
+                    last_seen_ms: 0,
+                    dht_stats: None,
+                    providers: Vec::new(),
                     created_ms: now_ms(),
                 };
                 let _ = db::put_item(
@@ -596,6 +630,109 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     },
                 );
                 send_json(response_out, 200, &json!({ "node": node }), None);
+            }
+
+            // Enqueue an ephemeral search job for an outbound-linked private `vineyardd`
+            (Method::Post, p) if p.starts_with("/v1/nodes/") && p.ends_with("/search") => {
+                let Some(sess) = session else {
+                    send_error(response_out, 401, "passkey sign-in required");
+                    return;
+                };
+                let node_id = p
+                    .trim_start_matches("/v1/nodes/")
+                    .trim_end_matches("/search");
+                let Some(node_item) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("nodes:{}", sess.user_id),
+                        sk: Some(node_id.to_string()),
+                    },
+                    true,
+                )
+                .ok()
+                .flatten() else {
+                    send_error(response_out, 404, "linked node not found");
+                    return;
+                };
+                let Ok(node) = serde_json::from_str::<LinkedNode>(&node_item.attributes_json) else {
+                    send_error(response_out, 500, "corrupt node record");
+                    return;
+                };
+                if node.kind != "outbound" {
+                    send_error(response_out, 400, "node is not an outbound-linked relay node");
+                    return;
+                }
+                if now_ms().saturating_sub(node.last_seen_ms) > 35_000 {
+                    send_error(response_out, 503, "linked vineyardd node is currently offline");
+                    return;
+                }
+                let Ok(payload_val) = serde_json::from_slice::<Value>(&body) else {
+                    send_error(response_out, 400, "invalid search JSON");
+                    return;
+                };
+
+                let job_id = format!("job_{}", random_b64url(16));
+                let job_doc = json!({
+                    "job_id": job_id,
+                    "node_id": node_id,
+                    "user_id": sess.user_id,
+                    "op": "search",
+                    "status": "pending",
+                    "payload": payload_val,
+                    "created_ms": now_ms(),
+                });
+                let _ = db::put_item(
+                    DB_TABLE,
+                    &Item {
+                        pk: format!("jobs:{node_id}"),
+                        sk: Some(job_id.clone()),
+                        attributes_json: job_doc.to_string(),
+                    },
+                );
+                send_json(response_out, 200, &json!({ "job_id": job_id, "status": "pending" }), None);
+            }
+
+            // Poll & atomically delete completed ephemeral job (ZERO search history retained!)
+            (Method::Get, p) if p.starts_with("/v1/nodes/") && p.contains("/jobs/") => {
+                let Some(sess) = session else {
+                    send_error(response_out, 401, "passkey sign-in required");
+                    return;
+                };
+                let rest = p.trim_start_matches("/v1/nodes/");
+                let Some((node_id, job_id)) = rest.split_once("/jobs/") else {
+                    send_error(response_out, 400, "invalid job path");
+                    return;
+                };
+                let Some(item) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("jobs:{node_id}"),
+                        sk: Some(job_id.to_string()),
+                    },
+                    true,
+                )
+                .ok()
+                .flatten() else {
+                    send_error(response_out, 404, "job not found or already consumed");
+                    return;
+                };
+                let val: Value = serde_json::from_str(&item.attributes_json).unwrap_or(Value::Null);
+                if val["user_id"].as_str() != Some(sess.user_id.as_str()) {
+                    send_error(response_out, 403, "forbidden");
+                    return;
+                }
+                let status = val["status"].as_str().unwrap_or("pending");
+                if status == "done" || status == "error" {
+                    // Delete immediately on read so zero search queries or results persist in solid:db!
+                    let _ = db::delete_item(
+                        DB_TABLE,
+                        &KeyValue {
+                            pk: format!("jobs:{node_id}"),
+                            sk: Some(job_id.to_string()),
+                        },
+                    );
+                }
+                send_json(response_out, 200, &val, None);
             }
 
             (Method::Delete, p) if p.starts_with("/v1/nodes/") => {
@@ -615,6 +752,259 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                         sk: Some(node_id.to_string()),
                     },
                 );
+                send_json(response_out, 200, &json!({ "ok": true }), None);
+            }
+
+            // --- Outbound Relay Endpoints for Private Self-Hosted `vineyardd --connect` ---
+            (Method::Post, "/v1/relay/register") => {
+                #[derive(Deserialize)]
+                struct Req {
+                    name: String,
+                    credential_id: String,
+                    public_key_hex: String,
+                    #[serde(default)]
+                    dht_stats: Option<Value>,
+                    #[serde(default)]
+                    providers: Vec<Value>,
+                }
+                let Ok(req) = serde_json::from_slice::<Req>(&body) else {
+                    send_error(response_out, 400, "invalid relay register JSON");
+                    return;
+                };
+                let Some(cred_item) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("cred:{}", req.credential_id.trim()),
+                        sk: Some("meta".into()),
+                    },
+                    true,
+                )
+                .ok()
+                .flatten() else {
+                    send_error(response_out, 401, "unknown passkey credential_id");
+                    return;
+                };
+                let cv: Value = serde_json::from_str(&cred_item.attributes_json).unwrap_or(Value::Null);
+                let expected_pk = cv["public_key_hex"].as_str().unwrap_or("");
+                if expected_pk.is_empty() || !constant_time_eq(expected_pk.as_bytes(), req.public_key_hex.trim().as_bytes()) {
+                    send_error(response_out, 401, "passkey public key mismatch");
+                    return;
+                }
+                let user_id = cv["user_id"].as_str().unwrap_or("").to_string();
+                let slug: String = req
+                    .name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                    .take(32)
+                    .collect();
+                let slug = if slug.is_empty() { "node".to_string() } else { slug };
+                let node_id = format!("relay_{slug}");
+                let relay_token = format!("vyr_{}", random_b64url(32));
+                let token_hash = sha256_hex(relay_token.as_bytes());
+                let now = now_ms();
+
+                let node = LinkedNode {
+                    id: node_id.clone(),
+                    label: req.name.trim().chars().take(64).collect(),
+                    url: format!("relay://{slug}"),
+                    auth_method: "passkey".into(),
+                    kind: "outbound".into(),
+                    last_seen_ms: now,
+                    dht_stats: req.dht_stats,
+                    providers: req.providers,
+                    created_ms: now,
+                };
+                let _ = db::put_item(
+                    DB_TABLE,
+                    &Item {
+                        pk: format!("nodes:{user_id}"),
+                        sk: Some(node_id.clone()),
+                        attributes_json: serde_json::to_string(&node).unwrap_or_default(),
+                    },
+                );
+                let _ = db::put_item(
+                    DB_TABLE,
+                    &Item {
+                        pk: format!("relaytok:{token_hash}"),
+                        sk: Some("active".into()),
+                        attributes_json: json!({
+                            "user_id": user_id,
+                            "node_id": node_id,
+                            "created_ms": now,
+                        })
+                        .to_string(),
+                    },
+                );
+                send_json(
+                    response_out,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "node_id": node_id,
+                        "relay_token": relay_token,
+                    }),
+                    None,
+                );
+            }
+
+            (Method::Post, "/v1/relay/heartbeat") => {
+                let Some((user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
+                    send_error(response_out, 401, "invalid relay token");
+                    return;
+                };
+                #[derive(Deserialize, Default)]
+                struct Req {
+                    dht_stats: Option<Value>,
+                    #[serde(default)]
+                    providers: Vec<Value>,
+                }
+                let req = serde_json::from_slice::<Req>(&body).unwrap_or_default();
+                if let Ok(Some(item)) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("nodes:{user_id}"),
+                        sk: Some(node_id.clone()),
+                    },
+                    true,
+                ) {
+                    if let Ok(mut node) = serde_json::from_str::<LinkedNode>(&item.attributes_json) {
+                        node.last_seen_ms = now_ms();
+                        if req.dht_stats.is_some() {
+                            node.dht_stats = req.dht_stats;
+                        }
+                        node.providers = req.providers;
+                        let _ = db::put_item(
+                            DB_TABLE,
+                            &Item {
+                                pk: format!("nodes:{user_id}"),
+                                sk: Some(node_id),
+                                attributes_json: serde_json::to_string(&node).unwrap_or_default(),
+                            },
+                        );
+                    }
+                }
+                send_json(response_out, 200, &json!({ "ok": true }), None);
+            }
+
+            (Method::Post, "/v1/relay/poll") => {
+                let Some((user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
+                    send_error(response_out, 401, "invalid relay token");
+                    return;
+                };
+                let now = now_ms();
+                // Keep last_seen_ms fresh on poll
+                if let Ok(Some(item)) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("nodes:{user_id}"),
+                        sk: Some(node_id.clone()),
+                    },
+                    false,
+                ) {
+                    if let Ok(mut node) = serde_json::from_str::<LinkedNode>(&item.attributes_json) {
+                        if now.saturating_sub(node.last_seen_ms) > 8_000 {
+                            node.last_seen_ms = now;
+                            let _ = db::put_item(
+                                DB_TABLE,
+                                &Item {
+                                    pk: format!("nodes:{user_id}"),
+                                    sk: Some(node_id.clone()),
+                                    attributes_json: serde_json::to_string(&node).unwrap_or_default(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                let mut claimed_job: Option<Value> = None;
+                if let Ok(qr) = db::query(&QueryRequest {
+                    table: DB_TABLE.into(),
+                    pk: format!("jobs:{node_id}"),
+                    sk_prefix: None,
+                    limit: Some(10),
+                    consistent_read: true,
+                }) {
+                    for item in qr.items {
+                        let Ok(mut val) = serde_json::from_str::<Value>(&item.attributes_json) else {
+                            continue;
+                        };
+                        let created = val["created_ms"].as_u64().unwrap_or(0);
+                        // Prune stale uncollected ephemeral jobs (> 60s old)
+                        if now.saturating_sub(created) > 60_000 {
+                            if let Some(sk) = item.sk {
+                                let _ = db::delete_item(
+                                    DB_TABLE,
+                                    &KeyValue {
+                                        pk: format!("jobs:{node_id}"),
+                                        sk: Some(sk),
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+                        if val["status"].as_str() == Some("pending") && claimed_job.is_none() {
+                            val["status"] = json!("claimed");
+                            if let Some(sk) = item.sk {
+                                let _ = db::put_item(
+                                    DB_TABLE,
+                                    &Item {
+                                        pk: format!("jobs:{node_id}"),
+                                        sk: Some(sk),
+                                        attributes_json: val.to_string(),
+                                    },
+                                );
+                            }
+                            claimed_job = Some(val);
+                        }
+                    }
+                }
+                send_json(response_out, 200, &json!({ "job": claimed_job }), None);
+            }
+
+            (Method::Post, "/v1/relay/respond") => {
+                let Some((_user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
+                    send_error(response_out, 401, "invalid relay token");
+                    return;
+                };
+                #[derive(Deserialize)]
+                struct Req {
+                    job_id: String,
+                    ok: bool,
+                    #[serde(default)]
+                    response: Option<Value>,
+                    #[serde(default)]
+                    error: Option<String>,
+                }
+                let Ok(req) = serde_json::from_slice::<Req>(&body) else {
+                    send_error(response_out, 400, "invalid relay respond JSON");
+                    return;
+                };
+                if let Ok(Some(item)) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("jobs:{node_id}"),
+                        sk: Some(req.job_id.clone()),
+                    },
+                    true,
+                ) {
+                    if let Ok(mut val) = serde_json::from_str::<Value>(&item.attributes_json) {
+                        val["status"] = json!(if req.ok { "done" } else { "error" });
+                        val["response"] = req.response.unwrap_or(Value::Null);
+                        val["error"] = json!(req.error);
+                        // Strip original query payload once response is stored
+                        val["payload"] = Value::Null;
+                        let _ = db::put_item(
+                            DB_TABLE,
+                            &Item {
+                                pk: format!("jobs:{node_id}"),
+                                sk: Some(req.job_id),
+                                attributes_json: val.to_string(),
+                            },
+                        );
+                    }
+                }
                 send_json(response_out, 200, &json!({ "ok": true }), None);
             }
 
@@ -851,6 +1241,39 @@ fn classify_privacy(query: &str) -> &'static str {
         return "sensitive";
     }
     "public"
+}
+
+fn auth_relay_token(auth_hdr: Option<&str>) -> Option<(String, String)> {
+    let tok = auth_hdr?.strip_prefix("Bearer ")?.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let h = sha256_hex(tok.as_bytes());
+    let item = db::get_item(
+        DB_TABLE,
+        &KeyValue {
+            pk: format!("relaytok:{h}"),
+            sk: Some("active".into()),
+        },
+        true,
+    )
+    .ok()
+    .flatten()?;
+    let val: Value = serde_json::from_str(&item.attributes_json).ok()?;
+    let uid = val["user_id"].as_str()?.to_string();
+    let nid = val["node_id"].as_str()?.to_string();
+    Some((uid, nid))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn load_user_nodes(user_id: &str) -> Vec<LinkedNode> {
