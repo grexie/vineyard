@@ -160,7 +160,7 @@ function updateAccountUI() {
     $("signed-in-handle").textContent = `Signed in as @${state.user.username}`;
 
     if (state.user.credential_id && state.user.public_key_hex) {
-      const cmd = `vineyardd --connect "${window.location.origin}" \\\n  --name "sentinel" \\\n  --passkey "${state.user.credential_id}:${state.user.public_key_hex}"`;
+      const cmd = `vineyardd --connect "${window.location.origin}" \\\n  --passkey "${state.user.credential_id}:${state.user.public_key_hex}"`;
       state.lastPasskeyCommand = cmd;
       $("passkey-cmd").textContent = cmd;
       $("account-passkey-cmd-wrap").classList.remove("hidden");
@@ -672,6 +672,9 @@ function openModal() {
   updateAccountUI();
   renderNodesList();
   $("node-modal").classList.remove("hidden");
+  if (state.user) {
+    syncLinkedNodesFromAccount();
+  }
 }
 
 function closeModal() {

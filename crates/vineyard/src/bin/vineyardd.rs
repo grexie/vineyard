@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
     let mut node_name = std::env::var("VINEYARD_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "sentinel".into());
+        .unwrap_or_else(default_machine_hostname);
     let mut rate_limit_per_min: usize = if hosted_low_cost { 30 } else { 0 };
     let mut auth_cfg = AuthConfig::open_local();
     if let Ok(tok) = std::env::var("VINEYARD_API_TOKEN") {
@@ -500,7 +500,7 @@ fn print_usage() {
            --api-token <TOKEN>             Static bearer token for pinotd -> vineyardd auth\n\
            --passkey <CRED_ID:PUBKEY_HEX>  Register authorized ES256/Ed25519 Passkey credential\n\
            --connect <HUB_URL>             Connect outbound to vineyard.grexie.com (no inbound ports)\n\
-           --name <NODE_NAME>              Node label advertised over --connect (default: sentinel)\n\
+           --name <NODE_NAME>              Node label advertised over --connect (default: machine hostname)\n\
            --allow-origin <ORIGIN>         Allow browser CORS origin (e.g. https://vineyard.grexie.com)\n\
          \n\
          LOCAL PLUGGABLE PROVIDERS (credentials stay strictly on this host):\n\
@@ -509,6 +509,24 @@ fn print_usage() {
            EXA_API_KEY                     Enable Exa local search provider\n\
            SEARXNG_URL                     Enable self-hosted SearXNG provider\n"
     );
+}
+
+fn default_machine_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let trimmed = h.trim().trim_end_matches(".local");
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "vineyard-node".to_string()
 }
 
 struct HyperIo<S>(S);
@@ -562,8 +580,8 @@ async fn run_outbound_relay(
 
         let mut last_hb = tokio::time::Instant::now();
         loop {
-            // Periodic heartbeat with live DHT & provider telemetry
-            if last_hb.elapsed() >= Duration::from_secs(12) {
+            // Periodic heartbeat with live DHT & provider telemetry (every 25s to keep relay cost low)
+            if last_hb.elapsed() >= Duration::from_secs(25) {
                 let hb = json!({
                     "dht_stats": node.dht_stats(),
                     "providers": node.list_providers(),
@@ -581,6 +599,7 @@ async fn run_outbound_relay(
                     if let Some(job) = val.get("job").filter(|j| !j.is_null()) {
                         let job_id = job["job_id"].as_str().unwrap_or("").to_string();
                         let op = job["op"].as_str().unwrap_or("search");
+                        let started = tokio::time::Instant::now();
                         let reply = match op {
                             "search" => {
                                 let query = job["payload"]["query"].as_str().unwrap_or("");
@@ -589,16 +608,33 @@ async fn run_outbound_relay(
                                 )
                                 .unwrap_or_default();
                                 match node.search(query, opts).await {
-                                    Ok(resp) => json!({
-                                        "job_id": job_id,
-                                        "ok": true,
-                                        "response": resp,
-                                    }),
-                                    Err(e) => json!({
-                                        "job_id": job_id,
-                                        "ok": false,
-                                        "error": e.to_string(),
-                                    }),
+                                    Ok(mut resp) => {
+                                        // Strip bulky full body_text before relaying to the browser UI
+                                        // so relay payloads stay tiny (~5-15 KiB) and fast.
+                                        for r in &mut resp.results {
+                                            r.body_text.clear();
+                                        }
+                                        eprintln!(
+                                            "[vineyardd] relay job {job_id} done in {}ms ({} results, provider={:?}, published={})",
+                                            started.elapsed().as_millis(),
+                                            resp.results.len(),
+                                            resp.used_provider,
+                                            resp.published_count
+                                        );
+                                        json!({
+                                            "job_id": job_id,
+                                            "ok": true,
+                                            "response": resp,
+                                        })
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[vineyardd] relay job {job_id} error: {e}");
+                                        json!({
+                                            "job_id": job_id,
+                                            "ok": false,
+                                            "error": e.to_string(),
+                                        })
+                                    }
                                 }
                             }
                             other => json!({
@@ -607,16 +643,25 @@ async fn run_outbound_relay(
                                 "error": format!("unsupported relay op '{other}'"),
                             }),
                         };
-                        let _ = relay_post_json(
+                        match relay_post_json(
                             &format!("{hub}/v1/relay/respond"),
                             Some(&relay_token),
                             &reply,
                         )
-                        .await;
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        .await
+                        {
+                            Ok((200, _)) => {}
+                            Ok((st, body)) => {
+                                eprintln!("[vineyardd] relay respond HTTP {st} for {job_id}: {body}");
+                            }
+                            Err(e) => {
+                                eprintln!("[vineyardd] relay respond failed for {job_id}: {e}");
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                         continue;
                     }
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
                 }
                 Ok((401, _)) => break, // re-register
                 Ok(_) => tokio::time::sleep(Duration::from_secs(3)).await,

@@ -30,7 +30,7 @@ use wasi::http::types::{
 
 const DB_TABLE: &str = "vineyard_web";
 const SESSION_COOKIE: &str = "vineyard_session";
-const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_BODY_BYTES: usize = 384 * 1024;
 /// Stay signed in until explicit Sign Out (1-year sliding TTL).
 const SESSION_TTL_MS: u64 = 365 * 24 * 3600 * 1000;
 const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
@@ -569,7 +569,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                 let nodes: Vec<Value> = load_user_nodes(&sess.user_id)
                     .into_iter()
                     .map(|n| {
-                        let online = n.kind == "outbound" && now.saturating_sub(n.last_seen_ms) < 30_000;
+                        let online = n.kind == "outbound" && now.saturating_sub(n.last_seen_ms) < 65_000;
                         json!({
                             "id": n.id,
                             "label": n.label,
@@ -663,7 +663,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     send_error(response_out, 400, "node is not an outbound-linked relay node");
                     return;
                 }
-                if now_ms().saturating_sub(node.last_seen_ms) > 35_000 {
+                if now_ms().saturating_sub(node.last_seen_ms) > 65_000 {
                     send_error(response_out, 503, "linked vineyardd node is currently offline");
                     return;
                 }
@@ -890,34 +890,11 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
             }
 
             (Method::Post, "/v1/relay/poll") => {
-                let Some((user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
+                let Some((_user_id, node_id)) = auth_relay_token(auth_hdr.as_deref()) else {
                     send_error(response_out, 401, "invalid relay token");
                     return;
                 };
                 let now = now_ms();
-                // Keep last_seen_ms fresh on poll
-                if let Ok(Some(item)) = db::get_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("nodes:{user_id}"),
-                        sk: Some(node_id.clone()),
-                    },
-                    false,
-                ) {
-                    if let Ok(mut node) = serde_json::from_str::<LinkedNode>(&item.attributes_json) {
-                        if now.saturating_sub(node.last_seen_ms) > 8_000 {
-                            node.last_seen_ms = now;
-                            let _ = db::put_item(
-                                DB_TABLE,
-                                &Item {
-                                    pk: format!("nodes:{user_id}"),
-                                    sk: Some(node_id.clone()),
-                                    attributes_json: serde_json::to_string(&node).unwrap_or_default(),
-                                },
-                            );
-                        }
-                    }
-                }
 
                 let mut claimed_job: Option<Value> = None;
                 if let Ok(qr) = db::query(&QueryRequest {
@@ -996,14 +973,17 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                         val["error"] = json!(req.error);
                         // Strip original query payload once response is stored
                         val["payload"] = Value::Null;
-                        let _ = db::put_item(
+                        if let Err(e) = db::put_item(
                             DB_TABLE,
                             &Item {
                                 pk: format!("jobs:{node_id}"),
                                 sk: Some(req.job_id),
                                 attributes_json: val.to_string(),
                             },
-                        );
+                        ) {
+                            send_error(response_out, 500, &format!("solid:db respond write failed: {e}"));
+                            return;
+                        }
                     }
                 }
                 send_json(response_out, 200, &json!({ "ok": true }), None);
