@@ -518,9 +518,11 @@ fn execute_mcp_tool(caller: &McpCaller, tool_name: &str, args: &Value) -> Result
                         "query": query,
                         "options": {
                             "mode": args["mode"].as_str().unwrap_or("auto"),
-                            "limit": args["limit"].as_u64().unwrap_or(8).clamp(1, 15),
+                            "limit": args["limit"].as_u64().unwrap_or(6).clamp(1, 12),
                             "provider": args.get("provider").and_then(|v| v.as_str()),
                             "publish_discoveries": args.get("publish_discoveries").and_then(|v| v.as_bool()),
+                            "fast_budget_ms": 950,
+                            "skip_favicons": true,
                         }
                     });
                     return invoke_ws_node_rpc(&target_key, "search", payload);
@@ -642,7 +644,7 @@ fn invoke_ws_node_rpc(target_key: &str, op: &str, payload: Value) -> Result<Valu
     });
     let frame_bytes = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
     let path = format!(
-        "/v1/request?key={}&req_id={}&timeout_ms=1800",
+        "/v1/request?key={}&req_id={}&timeout_ms=1600",
         url_encode(target_key),
         url_encode(&req_id)
     );
@@ -659,34 +661,30 @@ fn invoke_ws_node_rpc(target_key: &str, op: &str, payload: Value) -> Result<Valu
     }
 
     if status == 202 {
-        // Live web fetch/Solid verification exceeded 1.8s: wait briefly for the `$message` handler
-        // to drop the transient `rpc_reply` into `solid:db`, then delete it immediately on read!
-        let start = now_ms();
-        while now_ms().saturating_sub(start) < 4_500 {
-            if let Ok(Some(item)) = db::get_item(
+        // Stay strictly under Solid Hosted's 2,000ms Wasm wall-clock ceiling (zero 502s!):
+        // check once after 150ms for a just-finished reply, otherwise return a clean retryable JSON error.
+        let p = wasi::clocks::monotonic_clock::subscribe_duration(150_000_000);
+        p.block();
+        if let Ok(Some(item)) = db::get_item(
+            DB_TABLE,
+            &KeyValue {
+                pk: format!("mcp_res:{req_id}"),
+                sk: Some("reply".into()),
+            },
+            true,
+        ) {
+            let _ = db::delete_item(
                 DB_TABLE,
                 &KeyValue {
                     pk: format!("mcp_res:{req_id}"),
                     sk: Some("reply".into()),
                 },
-                true,
-            ) {
-                let _ = db::delete_item(
-                    DB_TABLE,
-                    &KeyValue {
-                        pk: format!("mcp_res:{req_id}"),
-                        sk: Some("reply".into()),
-                    },
-                );
-                let val: Value = serde_json::from_str(&item.attributes_json)
-                    .map_err(|e| format!("invalid stored rpc_reply JSON: {e}"))?;
-                return unwrap_rpc_reply(val);
-            }
-            // Brief non-busy sleep via WASI monotonic pollable (200ms)
-            let p = wasi::clocks::monotonic_clock::subscribe_duration(200_000_000);
-            p.block();
+            );
+            let val: Value = serde_json::from_str(&item.attributes_json)
+                .map_err(|e| format!("invalid stored rpc_reply JSON: {e}"))?;
+            return unwrap_rpc_reply(val);
         }
-        return Err("search took longer than gateway timeout — please retry (results are now cached in your node's DHT)".into());
+        return Err("your private node is still verifying live pages and indexing them into the DHT — retry this search in 2 seconds for instant DHT hits".into());
     }
 
     Err(format!(

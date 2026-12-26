@@ -52,12 +52,12 @@ pub struct VerifierConfig {
 impl Default for VerifierConfig {
     fn default() -> Self {
         Self {
-            fuel_per_document: 25_000_000,
+            fuel_per_document: 120_000_000,
             epoch_interval: Duration::from_millis(10),
-            sandbox_timeout: Duration::from_millis(1_500),
-            max_memory_bytes: 16 * 1024 * 1024,
+            sandbox_timeout: Duration::from_millis(2_500),
+            max_memory_bytes: 32 * 1024 * 1024,
             max_fetch_bytes: 2 * 1024 * 1024,
-            fetch_timeout: Duration::from_secs(8),
+            fetch_timeout: Duration::from_secs(6),
             max_redirects: 3,
             custom_extractor_wasm: None,
         }

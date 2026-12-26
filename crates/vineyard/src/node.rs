@@ -168,6 +168,13 @@ pub struct SearchOptions {
     /// Override minimum verified composite quality before falling back to a local provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_quality_threshold: Option<f64>,
+    /// Optional tight wall-clock budget (ms) for low-latency gateways like MCP (returns verified
+    /// results ready within the deadline without stalling on slow origins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_budget_ms: Option<u64>,
+    /// Skip favicon resolution (used by text-only MCP callers for lower latency).
+    #[serde(default)]
+    pub skip_favicons: bool,
 }
 
 fn default_limit() -> usize {
@@ -182,6 +189,8 @@ impl Default for SearchOptions {
             provider: None,
             publish_discoveries: None,
             min_quality_threshold: None,
+            fast_budget_ms: None,
+            skip_favicons: false,
         }
     }
 }
@@ -1009,13 +1018,18 @@ impl VineyardNode {
             let q_centroids = self.codebook.nearest_centroids(&q_emb, 3);
             let q_bin = q_emb.to_binary_code();
 
+            let cand_cap = if options.fast_budget_ms.is_some() {
+                limit.min(self.cfg.max_concurrent_verifications.max(4))
+            } else {
+                self.cfg.max_candidates_verified_per_search
+            };
             let raw_candidates = self
                 .dht
                 .discover_candidates(
                     &query_terms,
                     &q_centroids,
                     q_bin,
-                    self.cfg.max_candidates_verified_per_search,
+                    cand_cap,
                 )
                 .await;
 
@@ -1026,14 +1040,20 @@ impl VineyardNode {
                 .collect();
             dht_candidate_count = candidates.len();
 
-            // Verify candidates concurrently inside Solid (bounded by semaphore)
+            // Verify candidates concurrently inside Solid (bounded by semaphore & optional fast budget)
+            let per_fetch_cap = options
+                .fast_budget_ms
+                .map(|ms| std::time::Duration::from_millis(ms.min(1_200)))
+                .unwrap_or_else(|| std::time::Duration::from_secs(8));
             let verified_dht: Vec<_> = stream::iter(candidates)
                 .map(|cand| {
                     let verifier = self.verifier.clone();
                     let sem = self.verify_semaphore.clone();
                     async move {
                         let _permit = sem.acquire().await.ok()?;
-                        let res = verifier.fetch_and_verify(&cand.url).await;
+                        let res = tokio::time::timeout(per_fetch_cap, verifier.fetch_and_verify(&cand.url))
+                            .await
+                            .ok()?;
                         Some((cand, res))
                     }
                 })
@@ -1188,11 +1208,13 @@ impl VineyardNode {
                 used_provider = Some(provider_name.clone());
 
                 // Deduplicate, normalize, and filter blocked domains before live verification
+                let prov_cap = if options.fast_budget_ms.is_some() {
+                    limit.min(self.cfg.max_concurrent_verifications.max(4))
+                } else {
+                    self.cfg.max_candidates_verified_per_search
+                };
                 let mut to_verify = Vec::new();
-                for cand in provider_cands
-                    .into_iter()
-                    .take(self.cfg.max_candidates_verified_per_search)
-                {
+                for cand in provider_cands.into_iter().take(prov_cap) {
                     let Ok(canonical) = normalize_url(&cand.url) else {
                         continue;
                     };
@@ -1208,14 +1230,23 @@ impl VineyardNode {
                     to_verify.push((canonical, domain, cand));
                 }
 
-                // Independently verify every provider lead inside Solid
+                // Independently verify every provider lead inside Solid (bounded by optional fast budget)
+                let per_fetch_cap = options
+                    .fast_budget_ms
+                    .map(|ms| std::time::Duration::from_millis(ms.min(1_100)))
+                    .unwrap_or_else(|| std::time::Duration::from_secs(8));
                 let verified_provider: Vec<_> = stream::iter(to_verify)
                     .map(|(canonical, domain, cand)| {
                         let verifier = self.verifier.clone();
                         let sem = self.verify_semaphore.clone();
                         async move {
                             let _permit = sem.acquire().await.ok()?;
-                            let res = verifier.fetch_and_verify(&canonical).await;
+                            let res = tokio::time::timeout(
+                                per_fetch_cap,
+                                verifier.fetch_and_verify(&canonical),
+                            )
+                            .await
+                            .ok()?;
                             Some((canonical, domain, cand, res))
                         }
                     })
@@ -1322,38 +1353,39 @@ impl VineyardNode {
         }
         ordered.truncate(limit);
 
-        // Resolve DHT-cached favicons CONCURRENTLY for the final results (capped at 2s total so
-        // slow third-party icons can never stall an interactive search!)
-        let unique_domains: Vec<(String, String, Option<String>, bool)> = ordered
-            .iter()
-            .filter_map(|r| {
-                let dom = normalize_domain(&r.final_url).ok()?;
-                let (page_url, href, can_pub) = favicon_hints.remove(&dom)?;
-                Some((dom, page_url, href, can_pub))
-            })
-            .collect();
+        // Resolve DHT-cached favicons CONCURRENTLY for the final results (skipped on text-only MCP)
+        if !options.skip_favicons {
+            let unique_domains: Vec<(String, String, Option<String>, bool)> = ordered
+                .iter()
+                .filter_map(|r| {
+                    let dom = normalize_domain(&r.final_url).ok()?;
+                    let (page_url, href, can_pub) = favicon_hints.remove(&dom)?;
+                    Some((dom, page_url, href, can_pub))
+                })
+                .collect();
 
-        if !unique_domains.is_empty() {
-            let resolved_map: HashMap<String, Option<String>> = tokio::time::timeout(
-                std::time::Duration::from_millis(2_200),
-                stream::iter(unique_domains)
-                    .map(|(dom, page_url, href, can_pub)| async move {
-                        let uri = self
-                            .resolve_favicon(&dom, &page_url, href.as_deref(), can_pub)
-                            .await;
-                        (dom, uri)
-                    })
-                    .buffer_unordered(8)
-                    .collect::<HashMap<String, Option<String>>>(),
-            )
-            .await
-            .unwrap_or_default();
+            if !unique_domains.is_empty() {
+                let resolved_map: HashMap<String, Option<String>> = tokio::time::timeout(
+                    std::time::Duration::from_millis(2_200),
+                    stream::iter(unique_domains)
+                        .map(|(dom, page_url, href, can_pub)| async move {
+                            let uri = self
+                                .resolve_favicon(&dom, &page_url, href.as_deref(), can_pub)
+                                .await;
+                            (dom, uri)
+                        })
+                        .buffer_unordered(8)
+                        .collect::<HashMap<String, Option<String>>>(),
+                )
+                .await
+                .unwrap_or_default();
 
-            for r in &mut ordered {
-                if r.favicon_data_uri.is_none() {
-                    if let Ok(dom) = normalize_domain(&r.final_url) {
-                        if let Some(Some(uri)) = resolved_map.get(&dom) {
-                            r.favicon_data_uri = Some(uri.clone());
+                for r in &mut ordered {
+                    if r.favicon_data_uri.is_none() {
+                        if let Ok(dom) = normalize_domain(&r.final_url) {
+                            if let Some(Some(uri)) = resolved_map.get(&dom) {
+                                r.favicon_data_uri = Some(uri.clone());
+                            }
                         }
                     }
                 }

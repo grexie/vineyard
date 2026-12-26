@@ -211,7 +211,7 @@ fn scan_meta_and_links(
     let mut noindex = false;
     let mut canonical: Option<String> = None;
     let mut favicon: Option<String> = None;
-    let mut favicon_priority: u8 = 0; // 3 = svg icon, 2 = standard icon, 1 = apple-touch-icon
+    let mut favicon_priority: u8 = 0; // 4 = svg, 3 = png/webp, 2 = icon, 1 = apple-touch-icon
     let mut links: Vec<String> = Vec::new();
     let mut seen_links: HashSet<String> = HashSet::new();
 
@@ -222,8 +222,8 @@ fn scan_meta_and_links(
             let start = i;
             if let Some(rel_end) = raw[start..].find('>') {
                 let tag = &raw[start..=start + rel_end];
-                let tag_lower = tag.to_ascii_lowercase();
-                if tag_lower.starts_with("<meta") {
+                let tb = tag.as_bytes();
+                if starts_with_ignore_ascii_case(tb, b"<meta") {
                     let name = extract_attr(tag, "name")
                         .or_else(|| extract_attr(tag, "property"))
                         .unwrap_or_default()
@@ -240,7 +240,7 @@ fn scan_meta_and_links(
                     {
                         description = Some(collapse_whitespace(&decode_entities(&content)));
                     }
-                } else if tag_lower.starts_with("<link") {
+                } else if starts_with_ignore_ascii_case(tb, b"<link") {
                     let rel = extract_attr(tag, "rel")
                         .unwrap_or_default()
                         .to_ascii_lowercase();
@@ -286,8 +286,10 @@ fn scan_meta_and_links(
                             }
                         }
                     }
-                } else if (tag_lower.starts_with("<a ") || tag_lower.starts_with("<a\t") || tag_lower.starts_with("<a\n"))
-                    && links.len() < 64
+                } else if links.len() < 64
+                    && tb.len() >= 3
+                    && (tb[1] == b'a' || tb[1] == b'A')
+                    && tb[2].is_ascii_whitespace()
                 {
                     if let Some(href) = extract_attr(tag, "href") {
                         let decoded = decode_entities(href.trim());
@@ -314,6 +316,31 @@ fn scan_meta_and_links(
     }
 
     (description, noindex, canonical, favicon, links)
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn find_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let end = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -349,27 +376,32 @@ fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
 fn strip_html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(65_536));
     let bytes = html.as_bytes();
-    let lower = html.to_ascii_lowercase();
     let mut i = 0usize;
+    const SKIP_PAIRS: &[(&[u8], &[u8])] = &[
+        (b"<script", b"</script>"),
+        (b"<style", b"</style>"),
+        (b"<noscript", b"</noscript>"),
+        (b"<svg", b"</svg>"),
+        (b"<template", b"</template>"),
+    ];
 
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < 96_000 {
         if bytes[i] == b'<' {
+            let slice = &bytes[i..];
             // Skip HTML comments
-            if lower[i..].starts_with("<!--") {
-                if let Some(end) = lower[i + 4..].find("-->") {
+            if slice.starts_with(b"<!--") {
+                if let Some(end) = find_ignore_ascii_case(&bytes[i + 4..], b"-->") {
                     i = i + 4 + end + 3;
                     continue;
                 } else {
                     break;
                 }
             }
-            // Skip script / style / noscript / svg / template blocks completely
+            // Zero-allocation script / style / noscript / svg / template skipping
             let mut skipped_block = false;
-            for skip_tag in ["script", "style", "noscript", "svg", "template"] {
-                let open = format!("<{skip_tag}");
-                if lower[i..].starts_with(&open) {
-                    let close = format!("</{skip_tag}>");
-                    if let Some(end) = lower[i + open.len()..].find(&close) {
+            for &(open, close) in SKIP_PAIRS {
+                if starts_with_ignore_ascii_case(slice, open) {
+                    if let Some(end) = find_ignore_ascii_case(&bytes[i + open.len()..], close) {
                         i = i + open.len() + end + close.len();
                     } else {
                         i = bytes.len();
@@ -389,12 +421,11 @@ fn strip_html_to_text(html: &str) -> String {
                 continue;
             }
         }
-        if let Some(ch) = html[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        // Copy bulk plain-text run up to next '<' without per-char overhead
+        let next_lt = html[i..].find('<').map(|rel| i + rel).unwrap_or(bytes.len());
+        let chunk = &html[i..next_lt];
+        out.push_str(chunk);
+        i = next_lt;
     }
     out
 }
