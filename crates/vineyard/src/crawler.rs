@@ -649,6 +649,10 @@ impl AutonomousCrawler {
     }
 
     /// Spawn the cooperative background crawling loop on Tokio.
+    ///
+    /// When the local frontier is empty, periodically pulls a small batch of open public web URLs
+    /// from Common Crawl's CDX index (plus Wikipedia/open technical seeds if CDX is busy) so
+    /// newly started `vineyardd` nodes begin growing the Vineyard DHT politely out of the box.
     pub fn spawn_background_loop(self: Arc<Self>, node: Arc<VineyardNode>) {
         if !self.cfg.enabled {
             return;
@@ -660,6 +664,18 @@ impl AutonomousCrawler {
                 self.cfg.duty_cycle * 100.0,
                 self.cfg.monthly_byte_cap / (1024 * 1024 * 1024),
             );
+            const CC_SEED_PATTERNS: &[&str] = &[
+                "rust-lang.org/*",
+                "webassembly.org/*",
+                "en.wikipedia.org/wiki/Distributed_hash_table",
+                "developer.mozilla.org/en-US/docs/WebAssembly/*",
+                "w3.org/TR/*",
+                "ietf.org/*",
+            ];
+            let cc = vineyard_providers::CommonCrawlProvider::new();
+            let mut seed_cursor = 0usize;
+            let mut last_seed_attempt: Option<Instant> = None;
+
             loop {
                 match self.crawl_next_one(&node).await {
                     CrawlTickOutcome::Published(_) | CrawlTickOutcome::Unchanged(_) => {
@@ -668,7 +684,34 @@ impl AutonomousCrawler {
                     CrawlTickOutcome::YieldedToForeground => {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
-                    CrawlTickOutcome::FrontierEmpty | CrawlTickOutcome::BudgetExhausted => {
+                    CrawlTickOutcome::FrontierEmpty => {
+                        let should_seed = last_seed_attempt
+                            .map(|t| t.elapsed() >= Duration::from_secs(300))
+                            .unwrap_or(true);
+                        if should_seed && node.active_foreground_searches() == 0 {
+                            last_seed_attempt = Some(Instant::now());
+                            let pattern = CC_SEED_PATTERNS[seed_cursor % CC_SEED_PATTERNS.len()];
+                            seed_cursor = seed_cursor.wrapping_add(1);
+                            match cc.fetch_seed_urls(pattern, 16).await {
+                                Ok(urls) if !urls.is_empty() => {
+                                    let mut added = 0usize;
+                                    for u in urls {
+                                        if self.enqueue_url(&u, RevisitPolicy::infer_from_url(&u)) {
+                                            added += 1;
+                                        }
+                                    }
+                                    if added > 0 {
+                                        eprintln!(
+                                            "[vineyardd] seeded autonomous crawler frontier with {added} Common Crawl URLs ({pattern})"
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                    CrawlTickOutcome::BudgetExhausted => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                     _ => {

@@ -654,3 +654,99 @@ async fn autonomous_crawler_obeys_robots_txt_429_backoff_and_indexes_allowed_pag
     assert_eq!(st.pages_published, 1);
     assert_eq!(st.backoff_events, 1);
 }
+
+#[tokio::test]
+async fn auto_search_combines_dht_and_all_enabled_providers_ranked_by_score() {
+    let cluster = Arc::new(InMemoryCluster::new());
+    let web = Arc::new(InMemoryPageFetcher::new());
+
+    // 1. Page already in Vineyard DHT
+    web.insert_html(
+        "https://dht-origin.example/kademlia",
+        "<html><head><title>Kademlia DHT Routing Table</title></head><body><h1>Kademlia DHT</h1><p>Kademlia distributed hash table XOR routing protocol specification.</p></body></html>",
+    );
+    // 2. Page from provider #1 (e.g. Brave)
+    web.insert_html(
+        "https://brave-origin.example/kademlia-overview",
+        "<html><head><title>Kademlia Distributed Hash Table Overview</title></head><body><h1>Kademlia Distributed Hash Table</h1><p>Comprehensive guide to Kademlia distributed hash table peer discovery, k-buckets, and XOR distance metrics.</p></body></html>",
+    );
+    // 3. Page from provider #2 (e.g. Wikipedia)
+    web.insert_html(
+        "https://en.wikipedia.org/wiki/Kademlia",
+        "<html><head><title>Kademlia — Wikipedia</title></head><body><h1>Kademlia</h1><p>Kademlia is a distributed hash table for decentralized peer-to-peer computer networks designed by Petar Maymounkov and David Mazieres.</p></body></html>",
+    );
+
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockSearchProvider::new(
+        "brave",
+        vec![ProviderCandidate {
+            url: "https://brave-origin.example/kademlia-overview".into(),
+            title: "Kademlia Distributed Hash Table Overview".into(),
+            snippet: "Guide to Kademlia DHT".into(),
+            provider_name: "brave".into(),
+            published_date: None,
+        }],
+    )));
+    providers.register(Arc::new(MockSearchProvider::new(
+        "wikipedia",
+        vec![ProviderCandidate {
+            url: "https://en.wikipedia.org/wiki/Kademlia".into(),
+            title: "Kademlia — Wikipedia".into(),
+            snippet: "Kademlia distributed hash table".into(),
+            provider_name: "wikipedia".into(),
+            published_date: None,
+        }],
+    )));
+
+    let id = NodeIdentity::generate();
+    let mut cfg = VineyardConfig::default();
+    cfg.publish_pow_bits = 0;
+    cfg.dht.store.min_pow_bits = 0;
+    let node = VineyardNode::with_fetcher_and_transport(
+        id,
+        cfg,
+        cluster.clone(),
+        web.clone(),
+        providers,
+    )
+    .unwrap();
+
+    // Seed the DHT with one page first
+    node.publish_url("https://dht-origin.example/kademlia")
+        .await
+        .unwrap();
+
+    // Run default SearchMode::Auto — must include DHT + brave + wikipedia ALL combined and sorted by score!
+    let resp = node
+        .search("kademlia distributed hash table", SearchOptions::default())
+        .await
+        .unwrap();
+
+    assert!(resp.used_dht);
+    assert!(resp.used_providers.contains(&"brave".to_string()));
+    assert!(resp.used_providers.contains(&"wikipedia".to_string()));
+
+    let urls: Vec<&str> = resp.results.iter().map(|r| r.url.as_str()).collect();
+    assert!(
+        urls.contains(&"https://dht-origin.example/kademlia"),
+        "missing DHT result: {urls:?}"
+    );
+    assert!(
+        urls.contains(&"https://brave-origin.example/kademlia-overview"),
+        "missing brave provider result: {urls:?}"
+    );
+    assert!(
+        urls.contains(&"https://en.wikipedia.org/wiki/Kademlia"),
+        "missing wikipedia provider result: {urls:?}"
+    );
+
+    // Verify strictly descending composite score ordering
+    for pair in resp.results.windows(2) {
+        assert!(
+            pair[0].scores.composite >= pair[1].scores.composite,
+            "results must be ranked by descending composite score: {} < {}",
+            pair[0].scores.composite,
+            pair[1].scores.composite
+        );
+    }
+}

@@ -14,8 +14,8 @@ pub mod providers;
 
 pub use http_client::{HttpRequestSpec, HttpResponseData, ProviderHttpClient};
 pub use providers::{
-    BraveProvider, CustomHttpProvider, ExaProvider, MockSearchProvider, SearxngProvider,
-    TavilyProvider,
+    BraveProvider, CommonCrawlProvider, CustomHttpProvider, ExaProvider, MockSearchProvider,
+    SearxngProvider, TavilyProvider, WikipediaProvider, YaCyProvider,
 };
 
 use async_trait::async_trait;
@@ -68,14 +68,19 @@ pub struct ProviderInfo {
     /// Whether public URLs discovered via this provider may be independently fetched,
     /// verified, and contributed to the Vineyard DHT.
     pub supports_seeding: bool,
+    /// Whether this is a built-in zero-key free community discovery provider (e.g. Wikipedia,
+    /// YaCy freeworld DHT, Common Crawl CDX). Sensitive queries bypass free community providers.
+    #[serde(default)]
+    pub free_community: bool,
 }
 
 /// Pluggable local search provider trait.
 ///
-/// Users can plug in Tavily, Brave, SearXNG, Exa, or any custom search backend locally.
+/// Users can plug in Tavily, Brave, SearXNG, Exa, or any custom search backend locally,
+/// alongside built-in zero-key community providers (Wikipedia, YaCy freeworld, Common Crawl).
 #[async_trait]
 pub trait SearchProvider: Send + Sync {
-    /// Unique name (e.g. `"tavily"`, `"brave"`, `"searxng"`, `"exa"`, `"custom"`).
+    /// Unique name (e.g. `"tavily"`, `"brave"`, `"searxng"`, `"exa"`, `"wikipedia"`, `"yacy"`, `"commoncrawl"`).
     fn name(&self) -> &str;
 
     /// Provider kind identifier.
@@ -84,6 +89,11 @@ pub trait SearchProvider: Send + Sync {
     /// Whether verified public URLs from this provider may be published to the Vineyard DHT.
     fn supports_seeding(&self) -> bool {
         true
+    }
+
+    /// Whether this provider is a built-in free keyless community discovery source.
+    fn is_free_community(&self) -> bool {
+        false
     }
 
     /// Execute a local search query using the user's own credentials / endpoint.
@@ -95,6 +105,7 @@ pub trait SearchProvider: Send + Sync {
             kind: self.kind().to_string(),
             configured: true,
             supports_seeding: self.supports_seeding(),
+            free_community: self.is_free_community(),
         }
     }
 }
@@ -112,10 +123,12 @@ impl ProviderRegistry {
     }
 
     /// Build a registry automatically from standard local environment variables:
-    /// - `TAVILY_API_KEY`
-    /// - `BRAVE_API_KEY`
-    /// - `EXA_API_KEY`
-    /// - `SEARXNG_URL`
+    /// - User-configured providers: `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`
+    /// - Built-in free keyless community providers (enabled by default unless
+    ///   `VINEYARD_DISABLE_FREE_PROVIDERS=1`):
+    ///   - `wikipedia` (Wikimedia MediaWiki Search API)
+    ///   - `yacy` (YaCy `freeworld` P2P DHT peers, optionally overridden via `YACY_URL` / `YACY_SEEDS`)
+    ///   - `commoncrawl` (Common Crawl public CDX index)
     pub fn from_env() -> Self {
         let mut reg = Self::new();
         if let Ok(key) = std::env::var("TAVILY_API_KEY") {
@@ -138,7 +151,23 @@ impl ProviderRegistry {
                 reg.register(Arc::new(SearxngProvider::new(url)));
             }
         }
+
+        let disable_free = std::env::var("VINEYARD_DISABLE_FREE_PROVIDERS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+            .unwrap_or(false);
+        if !disable_free {
+            reg.register(Arc::new(WikipediaProvider::new()));
+            reg.register(Arc::new(YaCyProvider::from_env()));
+            reg.register(Arc::new(CommonCrawlProvider::new()));
+        }
         reg
+    }
+
+    pub fn all_providers(&self) -> Vec<Arc<dyn SearchProvider>> {
+        self.order
+            .iter()
+            .filter_map(|name| self.providers.get(name).cloned())
+            .collect()
     }
 
     pub fn register(&mut self, provider: Arc<dyn SearchProvider>) {

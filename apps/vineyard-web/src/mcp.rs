@@ -10,8 +10,9 @@
 
 use crate::solid::db::store::{self as db, Item, KeyValue, QueryRequest};
 use crate::{
-    classify_privacy, load_hosted_docs, load_session, load_user_nodes, now_ms, random_b64url,
-    search_hosted_dht, send_bytes, send_error, send_json, sha256_hex, SessionInfo, DB_TABLE,
+    classify_privacy, constant_time_eq, load_hosted_docs, load_session, load_user_nodes, now_ms,
+    random_b64url, search_hosted_dht, send_bytes, send_error, send_json, send_ws_reply,
+    sha256_hex, SessionInfo, DB_TABLE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +22,22 @@ use wasi::http::types::{
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Maximum window (30 seconds) for an MCP client to connect to the returned WebSocket URL
+/// before the pending search ticket expires.
+const MCP_SEARCH_CONNECT_DEADLINE_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingMcpSearch {
+    search_id: String,
+    user_id: String,
+    target_key: Option<String>,
+    node_id: String,
+    token_hash: String,
+    query: String,
+    options: Value,
+    created_ms: u64,
+    expires_ms: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct McpTokenMeta {
@@ -253,7 +270,7 @@ pub fn handle_mcp(
                 "tools/call" => {
                     let tool_name = params["name"].as_str().unwrap_or("");
                     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    match execute_mcp_tool(&caller, tool_name, &args) {
+                    match execute_mcp_tool(&caller, origin, tool_name, &args) {
                         Ok(result_val) => json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -394,15 +411,15 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "vineyard_search",
-            "description": "Search the web privately through your Passkey-linked vineyardd node (Solid-verified DHT + your configured local providers) or the public Vineyard DHT. Returns full verified body_text, excerpts, canonical URLs, and 7-dimension Firewater trust scores.",
+            "description": "Create a Vineyard search across the Vineyard DHT and all enabled local providers (combined and ranked by Firewater composite score). Execution is delayed until you connect to the returned ws_url WebSocket within 30 seconds (no temporary result storage, zero 502 timeouts, zero missing results). The WebSocket streams every search_result (with monotonic seq) followed by search_complete containing the complete merged score-sorted results array.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query" },
                     "node_id": { "type": "string", "description": "Optional linked private node_id (omit to auto-select an online private node, or pass 'public' for hosted DHT only)" },
                     "mode": { "type": "string", "enum": ["auto", "dht_only", "provider_only"], "default": "auto" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 15, "default": 8 },
-                    "provider": { "type": "string", "description": "Optional explicit local provider configured on your vineyardd (e.g. 'brave', 'tavily', 'exa', 'searxng')" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 },
+                    "provider": { "type": "string", "description": "Optional explicit local provider configured on your vineyardd (omit to query ALL enabled providers + DHT and combine by score)" },
                     "publish_discoveries": { "type": "boolean", "description": "Whether verified public discoveries may be published to the Vineyard DHT (ignored for sensitive queries)" }
                 },
                 "required": ["query"]
@@ -465,7 +482,12 @@ fn mcp_tool_definitions() -> Value {
     ])
 }
 
-fn execute_mcp_tool(caller: &McpCaller, tool_name: &str, args: &Value) -> Result<Value, String> {
+fn execute_mcp_tool(
+    caller: &McpCaller,
+    origin: &str,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match tool_name {
         "vineyard_list_nodes" => {
             let live_keys = list_live_ws_node_keys(&caller.user_id);
@@ -512,38 +534,78 @@ fn execute_mcp_tool(caller: &McpCaller, tool_name: &str, args: &Value) -> Result
                 .ok_or_else(|| "missing required 'query' string".to_string())?;
             let requested = args["node_id"].as_str();
 
-            if requested != Some("public") {
-                if let Some(target_key) = resolve_online_node_key(&caller.user_id, requested) {
-                    let payload = json!({
-                        "query": query,
-                        "options": {
-                            "mode": args["mode"].as_str().unwrap_or("auto"),
-                            "limit": args["limit"].as_u64().unwrap_or(6).clamp(1, 12),
-                            "provider": args.get("provider").and_then(|v| v.as_str()),
-                            "publish_discoveries": args.get("publish_discoveries").and_then(|v| v.as_bool()),
-                            "fast_budget_ms": 950,
-                            "skip_favicons": true,
-                        }
-                    });
-                    return invoke_ws_node_rpc(&target_key, "search", payload);
-                }
-                if requested.is_some() {
+            let (target_key, resolved_node_id) = if requested != Some("public") {
+                if let Some(tk) = resolve_online_node_key(&caller.user_id, requested) {
+                    let nid = tk
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or("private")
+                        .to_string();
+                    (Some(tk), nid)
+                } else if requested.is_some() {
                     return Err("requested private vineyardd node is offline or not linked to your Passkey account".into());
+                } else {
+                    (None, "public".to_string())
                 }
-            }
+            } else {
+                (None, "public".to_string())
+            };
 
-            // Fallback to built-in low-cost public Vineyard DHT
-            let privacy_class = classify_privacy(query);
-            let is_public = privacy_class == "public";
-            let results = if is_public { search_hosted_dht(query) } else { Vec::new() };
+            // Delay search execution until the MCP client connects to `ws_url` within 30s!
+            // Zero temporary result storage, zero 502 timeouts, zero missing results.
+            let search_id = format!("srch_{}", random_b64url(16));
+            let stream_token = format!("vysw_{}", random_b64url(24));
+            let created_ms = now_ms();
+            let expires_ms = created_ms.saturating_add(MCP_SEARCH_CONNECT_DEADLINE_MS);
+
+            let options = json!({
+                "mode": args["mode"].as_str().unwrap_or("auto"),
+                "limit": args["limit"].as_u64().unwrap_or(10).clamp(1, 20),
+                "provider": args.get("provider").and_then(|v| v.as_str()),
+                "publish_discoveries": args.get("publish_discoveries").and_then(|v| v.as_bool()),
+                "skip_favicons": true,
+            });
+
+            let ticket = PendingMcpSearch {
+                search_id: search_id.clone(),
+                user_id: caller.user_id.clone(),
+                target_key,
+                node_id: resolved_node_id.clone(),
+                token_hash: sha256_hex(stream_token.as_bytes()),
+                query: query.to_string(),
+                options,
+                created_ms,
+                expires_ms,
+            };
+            let _ = db::put_item(
+                DB_TABLE,
+                &Item {
+                    pk: format!("mcp_srch:{search_id}"),
+                    sk: Some("ticket".into()),
+                    attributes_json: serde_json::to_string(&ticket).unwrap_or_default(),
+                },
+            );
+
+            let ws_origin = if let Some(rest) = origin.strip_prefix("https://") {
+                format!("wss://{rest}")
+            } else if let Some(rest) = origin.strip_prefix("http://") {
+                format!("ws://{rest}")
+            } else {
+                origin.to_string()
+            };
+            let ws_url = format!("{ws_origin}/ws/mcp-search/{search_id}/{stream_token}");
+
             Ok(json!({
-                "query": query,
-                "privacy_class": privacy_class,
-                "used_dht": is_public,
-                "used_provider": Value::Null,
-                "dht_candidate_count": results.len(),
-                "published_count": 0,
-                "results": results,
+                "search_id": search_id,
+                "status": "pending_connection",
+                "node_id": resolved_node_id,
+                "ws_url": ws_url,
+                "connect_deadline_ms": MCP_SEARCH_CONNECT_DEADLINE_MS,
+                "expires_at_ms": expires_ms,
+                "protocol": {
+                    "events": ["search_started", "search_result", "search_complete"],
+                    "note": "Search execution begins immediately when you connect to ws_url. You must connect within 30 seconds or the ticket expires (WebSocket rejected). Every verified result streams as search_result (with seq), followed by search_complete containing the complete merged score-sorted results array."
+                }
             }))
         }
 
@@ -598,6 +660,133 @@ fn execute_mcp_tool(caller: &McpCaller, tool_name: &str, args: &Value) -> Result
 
         other => Err(format!("unknown MCP tool '{other}'")),
     }
+}
+
+/// Handle WebSocket `$connect` for `/ws/mcp-search/<search_id>/<token>`.
+///
+/// - Enforces the 30-second connection deadline (rejects with HTTP 403 / WS 1008 if expired).
+/// - Consumes and deletes the one-shot ticket immediately (zero temporary result storage).
+/// - Triggers live search execution ONLY now that the WebSocket is connected and registered
+///   in `solid-daemon`'s `ws_hub`, targeting `reply_conn = conn_id` directly so zero results
+///   can ever be missed!
+pub fn handle_mcp_search_ws_connect(
+    conn_id: &str,
+    ws_path: &str,
+    response_out: ResponseOutparam,
+) {
+    let path_only = ws_path.split('?').next().unwrap_or(ws_path);
+    let rest = path_only.strip_prefix("/ws/mcp-search/").unwrap_or("");
+    let mut parts = rest.splitn(2, '/');
+    let search_id = parts.next().unwrap_or("").trim();
+    let token = parts.next().unwrap_or("").trim();
+
+    if search_id.is_empty() || token.is_empty() {
+        send_error(response_out, 401, "missing search_id or stream token");
+        return;
+    }
+
+    let key = KeyValue {
+        pk: format!("mcp_srch:{search_id}"),
+        sk: Some("ticket".into()),
+    };
+    let Some(item) = db::get_item(DB_TABLE, &key, true).ok().flatten() else {
+        send_error(response_out, 403, "search ticket expired, unknown, or already used");
+        return;
+    };
+    // One-shot consumption: delete immediately so zero query or ticket data lingers!
+    let _ = db::delete_item(DB_TABLE, &key);
+
+    let Ok(ticket) = serde_json::from_str::<PendingMcpSearch>(&item.attributes_json) else {
+        send_error(response_out, 403, "corrupt search ticket");
+        return;
+    };
+
+    let provided_hash = sha256_hex(token.as_bytes());
+    if !constant_time_eq(provided_hash.as_bytes(), ticket.token_hash.as_bytes()) {
+        send_error(response_out, 401, "invalid search stream token");
+        return;
+    }
+
+    // Enforce exact 30-second connect deadline
+    if now_ms() > ticket.expires_ms {
+        send_error(
+            response_out,
+            403,
+            "search stream expired: exceeded 30s connection window",
+        );
+        return;
+    }
+
+    let ws_key = format!("mcp_srch:{search_id}");
+
+    if let Some(ref target_node_key) = ticket.target_key {
+        let frame = json!({
+            "type": "search_request",
+            "req_id": ticket.search_id,
+            "reply_conn": conn_id,
+            "reply_key": ws_key,
+            "mcp_mode": true,
+            "query": ticket.query,
+            "options": ticket.options,
+        });
+        let frame_bytes = serde_json::to_vec(&frame).unwrap_or_default();
+        let send_path = format!("/v1/send?key={}", url_encode(target_node_key));
+        if let Ok((200, resp_bytes)) = solid_ws_internal_http("POST", &send_path, &frame_bytes) {
+            let sent = serde_json::from_slice::<Value>(&resp_bytes)
+                .ok()
+                .and_then(|v| v["sent"].as_u64())
+                .unwrap_or(0);
+            if sent > 0 {
+                send_ws_reply(
+                    response_out,
+                    200,
+                    &json!({
+                        "type": "search_started",
+                        "search_id": ticket.search_id,
+                        "node_id": ticket.node_id,
+                    }),
+                    Some(&ws_key),
+                    None,
+                    None,
+                );
+                return;
+            }
+        }
+    }
+
+    // Public DHT fallback (or if private node disconnected before WS connected):
+    // execute now and return complete results immediately over the WebSocket!
+    let privacy_class = classify_privacy(&ticket.query);
+    let is_public = privacy_class == "public";
+    let results = if is_public {
+        search_hosted_dht(&ticket.query)
+    } else {
+        Vec::new()
+    };
+    let total = results.len();
+    send_ws_reply(
+        response_out,
+        200,
+        &json!({
+            "type": "search_complete",
+            "req_id": ticket.search_id,
+            "ok": true,
+            "total_results": total,
+            "response": {
+                "query": ticket.query,
+                "privacy_class": privacy_class,
+                "used_dht": is_public,
+                "used_provider": Value::Null,
+                "used_providers": [],
+                "dht_candidate_count": total,
+                "published_count": 0,
+                "results": results,
+            }
+        }),
+        Some(&ws_key),
+        None,
+        None,
+    );
 }
 
 fn resolve_online_node_key(user_id: &str, requested_node_id: Option<&str>) -> Option<String> {

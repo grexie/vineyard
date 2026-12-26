@@ -44,6 +44,13 @@ impl Default for ProviderHttpClient {
 }
 
 impl ProviderHttpClient {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            ..Self::default()
+        }
+    }
+
     pub async fn send(&self, req: HttpRequestSpec) -> Result<HttpResponseData> {
         let parsed =
             Url::parse(&req.url).map_err(|e| VineyardError::InvalidUrl(format!("{}: {e}", req.url)))?;
@@ -78,12 +85,18 @@ impl ProviderHttpClient {
                 format!("{host}:{port}")
             };
 
+            let has_accept = req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
             let mut builder = Request::builder()
                 .method(req.method.as_str())
                 .uri(path_and_query)
                 .header("host", authority)
-                .header("user-agent", "Vineyard/0.1")
-                .header("accept", "application/json");
+                .header("user-agent", "vineyard/1.0");
+            if !has_accept {
+                builder = builder.header("accept", "application/json");
+            }
             for (k, v) in &req.headers {
                 builder = builder.header(k.as_str(), v.as_str());
             }

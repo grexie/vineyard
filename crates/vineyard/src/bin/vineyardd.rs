@@ -602,7 +602,13 @@ fn print_usage() {
            TAVILY_API_KEY                  Enable Tavily local search provider\n\
            BRAVE_API_KEY                   Enable Brave Search local provider\n\
            EXA_API_KEY                     Enable Exa local search provider\n\
-           SEARXNG_URL                     Enable self-hosted SearXNG provider\n"
+           SEARXNG_URL                     Enable self-hosted SearXNG provider\n\
+         \n\
+         BUILT-IN FREE COMMUNITY PROVIDERS (enabled by default alongside the Vineyard DHT):\n\
+           wikipedia                       Wikimedia MediaWiki Search API (zero key)\n\
+           yacy                            YaCy freeworld P2P DHT peers (override via YACY_URL / YACY_SEEDS)\n\
+           commoncrawl                     Common Crawl CDX index + autonomous frontier seeding\n\
+           VINEYARD_DISABLE_FREE_PROVIDERS=1  Disable built-in free community providers\n"
     );
 }
 
@@ -792,27 +798,40 @@ async fn run_ws_session(
                     "search_request" => {
                         let req_id = msg["req_id"].as_str().unwrap_or("").to_string();
                         let reply_conn = msg["reply_conn"].as_str().unwrap_or("").to_string();
+                        let reply_key = msg["reply_key"].as_str().unwrap_or("").to_string();
+                        let mcp_mode = msg["mcp_mode"].as_bool().unwrap_or(false);
                         let query = msg["query"].as_str().unwrap_or("").to_string();
-                        let opts: SearchOptions = serde_json::from_value(msg["options"].clone())
-                            .unwrap_or_default();
-                        eprintln!("[vineyardd] WSS search {req_id} received");
+                        let mut opts: SearchOptions =
+                            serde_json::from_value(msg["options"].clone()).unwrap_or_default();
+                        if mcp_mode {
+                            opts.skip_favicons = true;
+                        }
+                        eprintln!("[vineyardd] WSS search {req_id} received (mcp_mode={mcp_mode})");
                         let n = node.clone();
                         let tx = out_tx.clone();
                                 tokio::spawn(async move {
                                     let started = tokio::time::Instant::now();
-                                    let (ev_tx, mut ev_rx) = mpsc::channel::<SearchEvent>(32);
+                                    let (ev_tx, mut ev_rx) = mpsc::channel::<SearchEvent>(64);
                                     let stream_tx = tx.clone();
                                     let stream_req_id = req_id.clone();
                                     let stream_reply_conn = reply_conn.clone();
+                                    let stream_reply_key = reply_key.clone();
                                     let fwd = tokio::spawn(async move {
                                         let mut streamed = 0usize;
                                         while let Some(ev) = ev_rx.recv().await {
-                                            if let SearchEvent::Result { result } = ev {
+                                            if let SearchEvent::Result { mut result } = ev {
+                                                let seq = streamed;
                                                 streamed += 1;
+                                                if mcp_mode {
+                                                    truncate_string_chars(&mut result.body_text, 12_000);
+                                                    result.favicon_data_uri = None;
+                                                }
                                                 let item_frame = json!({
                                                     "type": "search_result",
                                                     "req_id": stream_req_id,
+                                                    "seq": seq,
                                                     "reply_conn": stream_reply_conn,
+                                                    "reply_key": stream_reply_key,
                                                     "result": result,
                                                 });
                                                 if let Ok(bytes) = serde_json::to_vec(&item_frame) {
@@ -823,7 +842,7 @@ async fn run_ws_session(
                                         streamed
                                     });
                                     match n.search_stream(&query, opts, ev_tx).await {
-                                        Ok(resp) => {
+                                        Ok(mut resp) => {
                                             let count = fwd.await.unwrap_or(resp.results.len());
                                             // Share compact public DHT records (NEVER the query!)
                                             // for verified public pages published to the DHT
@@ -855,11 +874,24 @@ async fn run_ws_session(
                                             } else {
                                                 Vec::new()
                                             };
+                                            // Always include the complete final score-sorted results in
+                                            // `search_complete` so zero results can ever be missing from
+                                            // the WebSocket (browser or MCP)!
+                                            if mcp_mode {
+                                                cap_results_for_rpc(&mut resp.results);
+                                            } else {
+                                                for r in &mut resp.results {
+                                                    truncate_string_chars(&mut r.body_text, 24_000);
+                                                }
+                                            }
+                                            let total_results = resp.results.len();
                                             let done_frame = json!({
                                                 "type": "search_complete",
                                                 "req_id": req_id,
                                                 "reply_conn": reply_conn,
+                                                "reply_key": reply_key,
                                                 "ok": true,
+                                                "total_results": total_results,
                                                 "dht_stats": n.dht_stats(),
                                                 "dht_sync": dht_sync,
                                                 "response": {
@@ -868,15 +900,16 @@ async fn run_ws_session(
                                                     "privacy_reasons": resp.privacy_reasons,
                                                     "used_dht": resp.used_dht,
                                                     "used_provider": resp.used_provider,
+                                                    "used_providers": resp.used_providers,
                                                     "dht_candidate_count": resp.dht_candidate_count,
                                                     "published_count": resp.published_count,
-                                                    "results": [],
+                                                    "results": resp.results,
                                                 }
                                             });
                                             eprintln!(
-                                                "[vineyardd] WSS search {req_id} done in {}ms ({count} results with full body_text, provider={:?}, published={})",
+                                                "[vineyardd] WSS search {req_id} done in {}ms ({count}/{total_results} results, providers={:?}, published={})",
                                                 started.elapsed().as_millis(),
-                                                resp.used_provider,
+                                                resp.used_providers,
                                                 resp.published_count
                                             );
                                             if let Ok(bytes) = serde_json::to_vec(&done_frame) {
@@ -890,6 +923,7 @@ async fn run_ws_session(
                                                 "type": "search_complete",
                                                 "req_id": req_id,
                                                 "reply_conn": reply_conn,
+                                                "reply_key": reply_key,
                                                 "ok": false,
                                                 "error": e.to_string(),
                                             });

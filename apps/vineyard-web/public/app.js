@@ -749,7 +749,12 @@ async function executeSearch(query) {
       });
 
       const finalResponse = completion.response || {};
-      if (streamedCount === 0 && Array.isArray(finalResponse.results)) {
+      // Reconcile against the authoritative complete score-sorted results array in
+      // `search_complete` so zero results are ever missing and combined DHT + all enabled
+      // providers appear in exact descending composite score order.
+      if (Array.isArray(finalResponse.results) && finalResponse.results.length > 0) {
+        resultsList.innerHTML = "";
+        streamedCount = 0;
         for (const r of finalResponse.results) {
           appendResultItem(r);
           streamedCount += 1;

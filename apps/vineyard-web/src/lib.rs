@@ -961,6 +961,8 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                             None,
                         );
                     }
+                } else if ws_path.starts_with("/ws/mcp-search/") {
+                    mcp::handle_mcp_search_ws_connect(&conn_id, &ws_path, response_out);
                 } else if ws_path.starts_with("/ws/node") {
                     // Node authenticates via its first `node_register` WebSocket frame
                     send_ws_reply(
@@ -1232,6 +1234,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                         let mut out = msg.clone();
                         if let Some(obj) = out.as_object_mut() {
                             obj.remove("reply_conn");
+                            obj.remove("reply_key");
                             obj.remove("dht_sync");
                         }
                         send_ws_reply(response_out, 200, &out, None, None, Some(reply_conn));
@@ -1660,7 +1663,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn send_ws_reply(
+pub(crate) fn send_ws_reply(
     response_out: ResponseOutparam,
     status: u16,
     val: &Value,
@@ -1692,7 +1695,7 @@ fn send_ws_reply(
     send_bytes(response_out, status, headers, &body);
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

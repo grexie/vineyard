@@ -8,7 +8,10 @@ description = "Pluggable local search providers (Tavily, Brave, SearXNG, Exa, Cu
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
+flate2.workspace = true
+futures.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
