@@ -25,6 +25,9 @@ use vineyard_core::{normalize_url, ExtractedDocument, Result, VineyardError};
 /// Embedded compiled `wasm32-wasip2` untrusted HTML/text extractor component.
 pub const EMBEDDED_EXTRACTOR_WASM: &[u8] = include_bytes!("../assets/vineyard_extractor.wasm");
 
+/// Canonical HTTP `User-Agent` sent on all Vineyard web crawling and verification requests.
+pub const VINEYARD_CRAWLER_USER_AGENT: &str = "vineyard/1.0";
+
 /// Resource ceilings for Solid WASI Preview 2 untrusted document verification.
 #[derive(Debug, Clone)]
 pub struct VerifierConfig {
@@ -200,7 +203,7 @@ impl PageFetcher for SsrfSafeHttpFetcher {
                 .method("GET")
                 .uri(path_and_query)
                 .header("host", authority)
-                .header("user-agent", "VineyardVerifier/0.1 (+https://vineyard.grexie.com)")
+                .header("user-agent", VINEYARD_CRAWLER_USER_AGENT)
                 .header("accept", "text/html,text/plain,application/xhtml+xml;q=0.9,*/*;q=0.1")
                 .header("accept-language", "en")
                 .body(Full::new(Bytes::new()))
@@ -267,10 +270,7 @@ impl PageFetcher for TunneledPageFetcher {
                 method: "GET".into(),
                 uri: canonical.clone(),
                 headers: vec![
-                    (
-                        "user-agent".into(),
-                        "VineyardVerifier/0.1 (+https://vineyard.grexie.com)".into(),
-                    ),
+                    ("user-agent".into(), VINEYARD_CRAWLER_USER_AGENT.into()),
                     ("accept".into(), "text/html,text/plain".into()),
                 ],
                 body: Bytes::new(),

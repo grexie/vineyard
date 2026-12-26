@@ -10,7 +10,7 @@
 //! - **Deterministic domain assignment & advisory crawl leases**: short-lived advisory leases
 //!   prevent thousands of peers from independently crawling the same origin simultaneously.
 //! - **Network-wide politeness**: SSRF-safe `robots.txt` parsing & caching (`Disallow`, `Allow`,
-//!   `Crawl-delay`), identifiable `VineyardCrawler/0.1` user agent, exponential backoff on
+//!   `Crawl-delay`), identifiable `vineyard/1.0` user agent, exponential backoff on
 //!   HTTP `429`/`503`, HTTP `304 Not Modified` / content-hash deduplication, and adaptive
 //!   revisit intervals.
 //! - **Privacy by construction**: only crawls public URLs, respects `noindex` / `private`
@@ -152,7 +152,7 @@ pub struct RobotsRules {
 }
 
 impl RobotsRules {
-    /// Parse a `robots.txt` body honoring `VineyardCrawler` (if present) or `*` rules.
+    /// Parse a `robots.txt` body honoring `vineyard` / `vineyard/1.0` (if present) or `*` rules.
     pub fn parse(body: &str) -> Self {
         let mut specific = Self::default();
         let mut wildcard = Self::default();
