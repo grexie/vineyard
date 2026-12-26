@@ -1,14 +1,30 @@
 use crate::key::DhtKey;
+use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use vineyard_core::record::now_unix_secs;
 use vineyard_core::{
     normalize_domain, normalize_url, AttestationRecord, AttestationStatus, DeletionTombstone,
     DocumentRecord, DomainRecord, FaviconRecord, IndexNamespace, PostingEntry, Result,
     VineyardError,
 };
+
+const DOCS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("documents");
+const FAVICONS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("favicons");
+const TOMBSTONES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("tombstones");
+
+/// Incremental B-tree mutation applied asynchronously to `<data_dir>/vineyard.redb`.
+#[derive(Debug, Clone)]
+pub enum DiskOp {
+    PutDoc([u8; 32], Vec<u8>),
+    DelDoc([u8; 32]),
+    PutFavicon([u8; 32], Vec<u8>),
+    DelFavicon([u8; 32]),
+    PutTombstone(String, Vec<u8>),
+}
 
 fn default_max_disk_percent() -> f64 {
     10.0
@@ -130,11 +146,11 @@ pub struct StoreCounts {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedIndexSnapshot {
-    version: u32,
-    documents: Vec<DocumentRecord>,
-    favicons: Vec<FaviconRecord>,
-    tombstones: Vec<DeletionTombstone>,
+pub struct PersistedIndexSnapshot {
+    pub version: u32,
+    pub documents: Vec<DocumentRecord>,
+    pub favicons: Vec<FaviconRecord>,
+    pub tombstones: Vec<DeletionTombstone>,
 }
 
 /// LRU-bounded, disk-budget-aware shard store for the Vineyard DHT namespaces:
@@ -162,6 +178,9 @@ pub struct DhtStore {
     index_byte_cap: u64,
     disk_total_bytes: u64,
     lru_evictions: u64,
+    /// Embedded ACID B-tree store (`<data_dir>/vineyard.redb`) for incremental O(log N) persistence.
+    db: Option<Arc<Database>>,
+    pending_disk_ops: Vec<DiskOp>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,12 +195,26 @@ impl DhtStore {
     pub fn new(cfg: DhtStoreConfig) -> Self {
         let mut disk_total_bytes = 0u64;
         let mut computed_cap = DEFAULT_IN_MEMORY_CAP_BYTES;
+        let mut db = None;
 
         if let Some(ref dir) = cfg.data_dir {
             let _ = std::fs::create_dir_all(dir);
             if let Some((total, cap)) = detect_volume_disk_budget(dir, cfg.max_disk_percent) {
                 disk_total_bytes = total;
                 computed_cap = cap;
+            }
+            if cfg.storage_role != StorageRole::Light {
+                let db_path = dir.join("vineyard.redb");
+                if let Ok(opened) = Database::create(&db_path) {
+                    // Ensure tables exist
+                    if let Ok(wtx) = opened.begin_write() {
+                        let _ = wtx.open_table(DOCS_TABLE);
+                        let _ = wtx.open_table(FAVICONS_TABLE);
+                        let _ = wtx.open_table(TOMBSTONES_TABLE);
+                        let _ = wtx.commit();
+                    }
+                    db = Some(Arc::new(opened));
+                }
             }
         }
         let index_byte_cap = cfg.max_index_bytes.unwrap_or(computed_cap);
@@ -206,6 +239,8 @@ impl DhtStore {
             index_byte_cap,
             disk_total_bytes,
             lru_evictions: 0,
+            db,
+            pending_disk_ops: Vec::new(),
         };
         store.load_from_disk();
         store
@@ -215,59 +250,133 @@ impl DhtStore {
         self.lru_clock.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Persist a compact atomic snapshot of this shard's DHT documents, favicons, and tombstones
-    /// to `<data_dir>/dht-index.json` when `data_dir` is configured.
-    pub fn persist_to_disk(&self) {
-        let Some(ref dir) = self.cfg.data_dir else {
-            return;
-        };
-        if self.cfg.storage_role == StorageRole::Light {
-            return;
-        }
-        let _ = std::fs::create_dir_all(dir);
-        let snap = PersistedIndexSnapshot {
-            version: 1,
-            documents: self.documents.values().cloned().collect(),
-            favicons: self.favicons.values().cloned().collect(),
-            tombstones: self.tombstones.values().cloned().collect(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&snap) else {
-            return;
-        };
-        // Enforce byte ceiling on serialized snapshot as well
-        if self.index_byte_cap > 0 && bytes.len() as u64 > self.index_byte_cap {
+    pub fn db_handle(&self) -> Option<Arc<Database>> {
+        self.db.clone()
+    }
+
+    pub fn pending_disk_op_count(&self) -> usize {
+        self.pending_disk_ops.len()
+    }
+
+    pub fn take_pending_disk_ops(&mut self) -> Vec<DiskOp> {
+        std::mem::take(&mut self.pending_disk_ops)
+    }
+
+    /// Apply a batch of incremental `DiskOp`s in a single ACID `redb` write transaction.
+    pub fn apply_disk_ops(db: &Database, ops: &[DiskOp]) {
+        if ops.is_empty() {
             return;
         }
-        let tmp = dir.join("dht-index.json.tmp");
-        let target = dir.join("dht-index.json");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &target);
+        let Ok(wtx) = db.begin_write() else {
+            return;
+        };
+        {
+            if let (Ok(mut docs), Ok(mut favs), Ok(mut tombs)) = (
+                wtx.open_table(DOCS_TABLE),
+                wtx.open_table(FAVICONS_TABLE),
+                wtx.open_table(TOMBSTONES_TABLE),
+            ) {
+                for op in ops {
+                    match op {
+                        DiskOp::PutDoc(k, v) => {
+                            let _ = docs.insert(k.as_slice(), v.as_slice());
+                        }
+                        DiskOp::DelDoc(k) => {
+                            let _ = docs.remove(k.as_slice());
+                        }
+                        DiskOp::PutFavicon(k, v) => {
+                            let _ = favs.insert(k.as_slice(), v.as_slice());
+                        }
+                        DiskOp::DelFavicon(k) => {
+                            let _ = favs.remove(k.as_slice());
+                        }
+                        DiskOp::PutTombstone(url, v) => {
+                            let _ = tombs.insert(url.as_str(), v.as_slice());
+                        }
+                    }
+                }
+            }
         }
+        let _ = wtx.commit();
+    }
+
+    /// Flush all queued incremental mutations synchronously to `vineyard.redb`.
+    pub fn persist_to_disk(&mut self) {
+        let Some(db) = self.db.clone() else {
+            return;
+        };
+        let ops = std::mem::take(&mut self.pending_disk_ops);
+        Self::apply_disk_ops(&db, &ops);
     }
 
     fn load_from_disk(&mut self) {
-        let Some(ref dir) = self.cfg.data_dir else {
-            return;
-        };
-        let target = dir.join("dht-index.json");
-        let Ok(bytes) = std::fs::read(&target) else {
-            return;
-        };
-        let Ok(snap) = serde_json::from_slice::<PersistedIndexSnapshot>(&bytes) else {
-            return;
-        };
-        for tomb in snap.tombstones {
-            let _ = self.put_tombstone(tomb);
-        }
-        for fav in snap.favicons {
-            let _ = self.put_favicon(fav);
-        }
-        for doc in snap.documents {
-            // Reset per-minute publisher rate window during cold reload from own disk
-            self.publish_windows.clear();
-            let _ = self.put_document(doc);
+        let mut loaded_from_redb = 0usize;
+        if let Some(db) = self.db.clone() {
+            if let Ok(rtx) = db.begin_read() {
+                if let Ok(tombs) = rtx.open_table(TOMBSTONES_TABLE) {
+                    if let Ok(iter) = tombs.iter() {
+                        for entry in iter.flatten() {
+                            if let Ok(t) =
+                                serde_json::from_slice::<DeletionTombstone>(entry.1.value())
+                            {
+                                let _ = self.put_tombstone_inner(t, false);
+                            }
+                        }
+                    }
+                }
+                if let Ok(favs) = rtx.open_table(FAVICONS_TABLE) {
+                    if let Ok(iter) = favs.iter() {
+                        for entry in iter.flatten() {
+                            if let Ok(f) = serde_json::from_slice::<FaviconRecord>(entry.1.value())
+                            {
+                                let _ = self.put_favicon_inner(f, false);
+                            }
+                        }
+                    }
+                }
+                if let Ok(docs) = rtx.open_table(DOCS_TABLE) {
+                    if let Ok(iter) = docs.iter() {
+                        for entry in iter.flatten() {
+                            if let Ok(d) = serde_json::from_slice::<DocumentRecord>(entry.1.value())
+                            {
+                                self.publish_windows.clear();
+                                if self.put_document_inner(d, false).is_ok() {
+                                    loaded_from_redb += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.publish_windows.clear();
+
+        // One-time automatic migration from legacy `dht-index.json` into `vineyard.redb`!
+        if let Some(dir) = self.cfg.data_dir.clone() {
+            let legacy = dir.join("dht-index.json");
+            if legacy.exists() {
+                if loaded_from_redb == 0 {
+                    if let Ok(bytes) = std::fs::read(&legacy) {
+                        if let Ok(snap) = serde_json::from_slice::<PersistedIndexSnapshot>(&bytes) {
+                            for tomb in snap.tombstones {
+                                let _ = self.put_tombstone_inner(tomb, true);
+                            }
+                            for fav in snap.favicons {
+                                let _ = self.put_favicon_inner(fav, true);
+                            }
+                            for doc in snap.documents {
+                                self.publish_windows.clear();
+                                let _ = self.put_document_inner(doc, true);
+                            }
+                            self.publish_windows.clear();
+                            self.persist_to_disk();
+                        }
+                    }
+                }
+                let migrated = dir.join("dht-index.json.migrated");
+                let _ = std::fs::rename(&legacy, &migrated);
+            }
+        }
     }
 
     pub fn config(&self) -> &DhtStoreConfig {
@@ -277,6 +386,10 @@ impl DhtStore {
     /// Validate signature, PoW, expiry, tombstone status, and rate limit, then index
     /// the `DocumentRecord` across Document, Keyword, Semantic, Domain, and Temporal namespaces.
     pub fn put_document(&mut self, record: DocumentRecord) -> Result<()> {
+        self.put_document_inner(record, true)
+    }
+
+    fn put_document_inner(&mut self, record: DocumentRecord, record_disk_op: bool) -> Result<()> {
         let now = now_unix_secs();
         record.verify(now, self.cfg.min_pow_bits)?;
         if self.cfg.storage_role == StorageRole::Light || self.cfg.max_documents == 0 {
@@ -375,6 +488,12 @@ impl DhtStore {
         }
         self.estimated_index_bytes = self.estimated_index_bytes.saturating_add(incoming_bytes);
         self.doc_lru.insert(doc_key, AtomicU64::new(tick));
+        if record_disk_op && self.db.is_some() {
+            if let Ok(bytes) = serde_json::to_vec(&record) {
+                self.pending_disk_ops
+                    .push(DiskOp::PutDoc(doc_key.0, bytes));
+            }
+        }
         self.documents.insert(doc_key, record);
         Ok(())
     }
@@ -397,10 +516,18 @@ impl DhtStore {
 
     /// Apply a signed deletion tombstone and purge matching URL records from this shard.
     pub fn put_tombstone(&mut self, tombstone: DeletionTombstone) -> Result<()> {
+        self.put_tombstone_inner(tombstone, true)
+    }
+
+    fn put_tombstone_inner(
+        &mut self,
+        tombstone: DeletionTombstone,
+        record_disk_op: bool,
+    ) -> Result<()> {
         tombstone.verify()?;
         let canonical_url = normalize_url(&tombstone.url)?;
         let doc_key = DhtKey::document(&canonical_url);
-        self.documents.remove(&doc_key);
+        self.remove_document_key(&doc_key);
         self.attestations
             .remove(&DhtKey::attestation(&canonical_url));
         for list in self.keyword_postings.values_mut() {
@@ -411,6 +538,12 @@ impl DhtStore {
         }
         for list in self.temporal_postings.values_mut() {
             list.retain(|p| p.url != canonical_url);
+        }
+        if record_disk_op && self.db.is_some() {
+            if let Ok(bytes) = serde_json::to_vec(&tombstone) {
+                self.pending_disk_ops
+                    .push(DiskOp::PutTombstone(canonical_url.clone(), bytes));
+            }
         }
         self.tombstones.insert(canonical_url, tombstone);
         Ok(())
@@ -457,6 +590,10 @@ impl DhtStore {
 
     /// Store a signed domain favicon record in the DHT (`fav:v1:<domain>`).
     pub fn put_favicon(&mut self, favicon: FaviconRecord) -> Result<()> {
+        self.put_favicon_inner(favicon, true)
+    }
+
+    fn put_favicon_inner(&mut self, favicon: FaviconRecord, record_disk_op: bool) -> Result<()> {
         let now = now_unix_secs();
         favicon.verify(now)?;
         if self.cfg.storage_role == StorageRole::Light {
@@ -474,6 +611,12 @@ impl DhtStore {
         self.estimated_index_bytes = self.estimated_index_bytes.saturating_add(incoming);
         self.favicon_lru
             .insert(key, AtomicU64::new(self.next_lru_tick()));
+        if record_disk_op && self.db.is_some() {
+            if let Ok(bytes) = serde_json::to_vec(&favicon) {
+                self.pending_disk_ops
+                    .push(DiskOp::PutFavicon(key.0, bytes));
+            }
+        }
         self.favicons.insert(key, favicon);
         Ok(())
     }
@@ -613,6 +756,9 @@ impl DhtStore {
 
     fn remove_document_key(&mut self, key: &DhtKey) {
         if let Some(doc) = self.documents.remove(key) {
+            if self.db.is_some() {
+                self.pending_disk_ops.push(DiskOp::DelDoc(key.0));
+            }
             if let Some(sz) = self.doc_bytes.remove(key) {
                 self.estimated_index_bytes = self.estimated_index_bytes.saturating_sub(sz);
             }
@@ -648,6 +794,10 @@ impl DhtStore {
 
     fn remove_favicon_key(&mut self, key: &DhtKey) {
         if self.favicons.remove(key).is_some() {
+            if self.db.is_some() {
+                self.pending_disk_ops
+                    .push(DiskOp::DelFavicon(key.0));
+            }
             if let Some(sz) = self.favicon_bytes.remove(key) {
                 self.estimated_index_bytes = self.estimated_index_bytes.saturating_sub(sz);
             }

@@ -511,10 +511,7 @@ impl VineyardNode {
             }
         }
 
-        let resp = self.search(trimmed, options).await?;
-        for r in &resp.results {
-            let _ = tx.send(SearchEvent::Result { result: r.clone() }).await;
-        }
+        let resp = self.search_internal(trimmed, options, Some(tx.clone())).await?;
         let _ = tx
             .send(SearchEvent::Complete {
                 response: resp.clone(),
@@ -945,6 +942,15 @@ impl VineyardNode {
     /// 4. Quality/coverage-based fallback to user's pluggable local `SearchProvider`(s).
     /// 5. Independent verification & signed publication of public provider hits to the DHT.
     pub async fn search(&self, query: &str, options: SearchOptions) -> Result<SearchResponse> {
+        self.search_internal(query, options, None).await
+    }
+
+    async fn search_internal(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        stream_tx: Option<tokio::sync::mpsc::Sender<SearchEvent>>,
+    ) -> Result<SearchResponse> {
         let query = query.trim();
         if query.is_empty() {
             return Err(VineyardError::InvalidRecord("query cannot be empty".into()));
@@ -1012,7 +1018,49 @@ impl VineyardNode {
         let mut dht_candidate_count = 0usize;
         let mut published_count = 0usize;
 
-        // --- Phase 1: Vineyard DHT discovery + live Solid verification ---
+        // --- Parallel Discovery: launch ALL enabled local providers concurrently while DHT verifies! ---
+        let use_providers = match options.mode {
+            SearchMode::DhtOnly => false,
+            SearchMode::ProviderOnly => true,
+            SearchMode::Auto => true,
+        };
+
+        let mut provider_join_set = tokio::task::JoinSet::new();
+        if use_providers {
+            let allow_free_community = privacy_report.class.allows_dht_lookup();
+            let selected_providers: Vec<Arc<dyn SearchProvider>> = {
+                let reg = self.providers.read().expect("providers lock");
+                if reg.is_empty() {
+                    Vec::new()
+                } else if let Some(ref pref) = options.provider {
+                    reg.get(pref).into_iter().collect()
+                } else {
+                    reg.all_providers()
+                        .into_iter()
+                        .filter(|p| allow_free_community || !p.is_free_community())
+                        .collect()
+                }
+            };
+            let provider_timeout = options
+                .fast_budget_ms
+                .map(|ms| std::time::Duration::from_millis((ms / 2).clamp(350, 1_000)))
+                .unwrap_or_else(|| std::time::Duration::from_millis(2_400));
+            for (order_idx, p) in selected_providers.into_iter().enumerate() {
+                let q = query.to_string();
+                provider_join_set.spawn(async move {
+                    let name = p.name().to_string();
+                    let seeding = p.supports_seeding();
+                    let res = tokio::time::timeout(provider_timeout, p.search(&q, limit))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default();
+                    (order_idx, name, seeding, res)
+                });
+            }
+        }
+
+        // --- Phase 1: Vineyard DHT discovery + live Solid verification (streams hits immediately!) ---
         if use_dht {
             let query_terms: Vec<String> = extract_terms(query, 8)
                 .into_iter()
@@ -1025,7 +1073,7 @@ impl VineyardNode {
             let cand_cap = if options.fast_budget_ms.is_some() {
                 limit.min(self.cfg.max_concurrent_verifications.max(4))
             } else {
-                self.cfg.max_candidates_verified_per_search
+                limit.max(8).min(10)
             };
             let raw_candidates = self
                 .dht
@@ -1044,12 +1092,13 @@ impl VineyardNode {
                 .collect();
             dht_candidate_count = candidates.len();
 
-            // Verify candidates concurrently inside Solid (bounded by semaphore & optional fast budget)
+            // Verify DHT candidates concurrently inside Solid with tight 3.5s per-origin cap,
+            // streaming each verified hit immediately to the WebSocket!
             let per_fetch_cap = options
                 .fast_budget_ms
                 .map(|ms| std::time::Duration::from_millis(ms.min(1_200)))
-                .unwrap_or_else(|| std::time::Duration::from_secs(8));
-            let verified_dht: Vec<_> = stream::iter(candidates)
+                .unwrap_or_else(|| std::time::Duration::from_millis(3_500));
+            let mut dht_stream = stream::iter(candidates)
                 .map(|cand| {
                     let verifier = self.verifier.clone();
                     let sem = self.verify_semaphore.clone();
@@ -1061,26 +1110,18 @@ impl VineyardNode {
                         Some((cand, res))
                     }
                 })
-                .buffer_unordered(self.cfg.max_concurrent_verifications.max(1))
-                .filter_map(|x| async move { x })
-                .collect()
-                .await;
+                .buffer_unordered(self.cfg.max_concurrent_verifications.max(8));
 
-            // Count distinct corroborating domains among successfully verified candidates
-            let corroborating_domains = verified_dht
-                .iter()
-                .filter(|(_, r)| r.is_ok())
-                .filter_map(|(c, _)| Some(c.domain.clone()))
-                .collect::<HashSet<_>>()
-                .len() as u32;
-
-            for (cand, fetch_res) in verified_dht {
+            let mut dht_seen_domains: HashSet<String> = HashSet::new();
+            while let Some(item) = dht_stream.next().await {
+                let Some((cand, fetch_res)) = item else {
+                    continue;
+                };
                 let Ok(sandbox_report) = fetch_res else {
                     continue;
                 };
                 let doc = sandbox_report.document;
                 if doc.noindex {
-                    // Respect author opt-out: emit NoIndex attestation if permitted and skip serving
                     if allow_publish && policy_snapshot.allow_dht_attestations {
                         let _ = self
                             .publish_attestation(&cand.url, &doc.content_hash, AttestationStatus::NoIndex)
@@ -1089,6 +1130,8 @@ impl VineyardNode {
                     continue;
                 }
 
+                dht_seen_domains.insert(cand.domain.clone());
+                let corroborating_domains = dht_seen_domains.len() as u32;
                 let hash_matched = cand.expected_content_hash == doc.content_hash;
                 let domain_prior = policy_snapshot.domain_prior(&cand.domain);
                 let scores = self
@@ -1119,7 +1162,6 @@ impl VineyardNode {
                     continue;
                 }
 
-                // Self-healing DHT: publish independent signed attestation after live verification
                 if allow_publish && policy_snapshot.allow_dht_attestations {
                     let status = if hash_matched {
                         AttestationStatus::Valid
@@ -1132,10 +1174,20 @@ impl VineyardNode {
                 }
 
                 if seen_urls.insert(doc.url.clone()) {
-                    favicon_hints
-                        .entry(cand.domain.clone())
-                        .or_insert_with(|| (doc.final_url.clone(), doc.favicon_url.clone(), allow_publish));
-                    verified_results.push(VerifiedResult {
+                    let cached_fav = if options.skip_favicons {
+                        None
+                    } else {
+                        self.dht
+                            .get_favicon(&cand.domain)
+                            .await
+                            .map(|f| f.data_uri)
+                    };
+                    if cached_fav.is_none() {
+                        favicon_hints
+                            .entry(cand.domain.clone())
+                            .or_insert_with(|| (doc.final_url.clone(), doc.favicon_url.clone(), allow_publish));
+                    }
+                    let vr = VerifiedResult {
                         url: doc.url,
                         final_url: doc.final_url,
                         title: doc.title,
@@ -1143,7 +1195,7 @@ impl VineyardNode {
                         body_text: doc.body_text,
                         content_hash: doc.content_hash,
                         language: doc.language,
-                        favicon_data_uri: None,
+                        favicon_data_uri: cached_fav,
                         discovered_via: cand.discovered_via,
                         provider_name: Some("Vineyard".into()),
                         verified_live: true,
@@ -1152,67 +1204,29 @@ impl VineyardNode {
                         published_to_dht: false,
                         indexed_at: cand.indexed_at,
                         scores,
-                    });
+                    };
+                    if let Some(ref tx) = stream_tx {
+                        let _ = tx.send(SearchEvent::Result { result: vr.clone() }).await;
+                    }
+                    verified_results.push(vr);
                 }
             }
         }
 
-        // --- Phase 2: Query ALL enabled local SearchProvider(s) concurrently and merge with DHT ---
-        let use_providers = match options.mode {
-            SearchMode::DhtOnly => false,
-            SearchMode::ProviderOnly => true,
-            SearchMode::Auto => true,
-        };
-
+        // --- Phase 2: Collect parallel provider results & stream verified leads immediately ---
         let mut used_providers: Vec<String> = Vec::new();
 
         if use_providers {
-            let allow_free_community = privacy_report.class.allows_dht_lookup();
-            let selected_providers: Vec<Arc<dyn SearchProvider>> = {
-                let reg = self.providers.read().expect("providers lock");
-                if reg.is_empty() {
-                    Vec::new()
-                } else if let Some(ref pref) = options.provider {
-                    reg.get(pref).into_iter().collect()
-                } else {
-                    reg.all_providers()
-                        .into_iter()
-                        .filter(|p| allow_free_community || !p.is_free_community())
-                        .collect()
-                }
-            };
-
-            if !selected_providers.is_empty() {
-                let provider_timeout = options
-                    .fast_budget_ms
-                    .map(|ms| std::time::Duration::from_millis((ms / 2).clamp(350, 1_000)))
-                    .unwrap_or_else(|| std::time::Duration::from_millis(3_500));
-
-                // Fan out across ALL enabled providers concurrently so DHT + paid/self-hosted +
-                // free community providers (Wikipedia, YaCy, Common Crawl) all contribute!
-                let mut join_set = tokio::task::JoinSet::new();
-                for (order_idx, p) in selected_providers.into_iter().enumerate() {
-                    let q = query.to_string();
-                    join_set.spawn(async move {
-                        let name = p.name().to_string();
-                        let seeding = p.supports_seeding();
-                        let res = tokio::time::timeout(provider_timeout, p.search(&q, limit))
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .unwrap_or_default();
-                        (order_idx, name, seeding, res)
-                    });
-                }
-                let mut collected: Vec<(usize, String, bool, Vec<vineyard_providers::ProviderCandidate>)> =
-                    Vec::new();
-                while let Some(joined) = join_set.join_next().await {
-                    if let Ok((order_idx, name, seeding, cands)) = joined {
-                        if !cands.is_empty() {
-                            collected.push((order_idx, name, seeding, cands));
-                        }
+            let mut collected: Vec<(usize, String, bool, Vec<vineyard_providers::ProviderCandidate>)> =
+                Vec::new();
+            while let Some(joined) = provider_join_set.join_next().await {
+                if let Ok((order_idx, name, seeding, cands)) = joined {
+                    if !cands.is_empty() {
+                        collected.push((order_idx, name, seeding, cands));
                     }
                 }
+            }
+            if !collected.is_empty() {
                 collected.sort_by_key(|(idx, _, _, _)| *idx);
                 let per_provider_batches: Vec<(String, bool, Vec<vineyard_providers::ProviderCandidate>)> =
                     collected
@@ -1231,7 +1245,7 @@ impl VineyardNode {
                 let prov_cap = if options.fast_budget_ms.is_some() {
                     limit.max(6).min(self.cfg.max_concurrent_verifications.max(6))
                 } else {
-                    self.cfg.max_candidates_verified_per_search.max(limit * 2)
+                    limit.max(8).min(12)
                 };
                 let mut to_verify: Vec<(String, String, String, bool, vineyard_providers::ProviderCandidate)> =
                     Vec::new();
@@ -1271,12 +1285,13 @@ impl VineyardNode {
                     }
                 }
 
-                // Independently verify every provider lead inside Solid concurrently
+                // Independently verify every provider lead inside Solid concurrently (3.5s cap)
+                // and stream each verified result immediately as it completes!
                 let per_fetch_cap = options
                     .fast_budget_ms
                     .map(|ms| std::time::Duration::from_millis(ms.min(1_100)))
-                    .unwrap_or_else(|| std::time::Duration::from_secs(7));
-                let verified_provider: Vec<_> = stream::iter(to_verify)
+                    .unwrap_or_else(|| std::time::Duration::from_millis(3_500));
+                let mut prov_stream = stream::iter(to_verify)
                     .map(|(canonical, domain, pname, supports_seeding, cand)| {
                         let verifier = self.verifier.clone();
                         let sem = self.verify_semaphore.clone();
@@ -1291,25 +1306,19 @@ impl VineyardNode {
                             Some((canonical, domain, pname, supports_seeding, cand, res))
                         }
                     })
-                    .buffer_unordered(self.cfg.max_concurrent_verifications.max(1))
-                    .filter_map(|x| async move { x })
-                    .collect()
-                    .await;
+                    .buffer_unordered(self.cfg.max_concurrent_verifications.max(8));
 
-                let corroborating_domains = verified_provider
-                    .iter()
-                    .filter(|(_, _, _, _, _, r)| r.is_ok())
-                    .map(|(_, d, _, _, _, _)| d.clone())
-                    .collect::<HashSet<_>>()
-                    .len() as u32;
-
-                for (_canonical, domain, provider_name, provider_supports_seeding, _lead, fetch_res) in
-                    verified_provider
-                {
+                let mut prov_seen_domains: HashSet<String> = HashSet::new();
+                while let Some(item) = prov_stream.next().await {
+                    let Some((_canonical, domain, provider_name, provider_supports_seeding, _lead, fetch_res)) = item else {
+                        continue;
+                    };
                     let Ok(sandbox_report) = fetch_res else {
                         continue;
                     };
                     let doc = sandbox_report.document;
+                    prov_seen_domains.insert(domain.clone());
+                    let corroborating_domains = prov_seen_domains.len() as u32;
                     let domain_prior = policy_snapshot.domain_prior(&domain);
                     let scores = self
                         .scorer
@@ -1344,8 +1353,6 @@ impl VineyardNode {
                             published = true;
                             published_count += 1;
                         }
-                        // Organically feed public outbound hyperlinks extracted from this
-                        // verified public page into the autonomous crawler frontier (never queries!)
                         if let Ok(base) = Url::parse(&doc.final_url) {
                             for href in doc.links.iter().take(8) {
                                 if let Ok(mut joined) = base.join(href) {
@@ -1362,14 +1369,21 @@ impl VineyardNode {
                     }
 
                     if seen_urls.insert(doc.url.clone()) {
-                        favicon_hints.entry(domain.clone()).or_insert_with(|| {
-                            (
-                                doc.final_url.clone(),
-                                doc.favicon_url.clone(),
-                                allow_publish && !doc.noindex,
-                            )
-                        });
-                        verified_results.push(VerifiedResult {
+                        let cached_fav = if options.skip_favicons {
+                            None
+                        } else {
+                            self.dht.get_favicon(&domain).await.map(|f| f.data_uri)
+                        };
+                        if cached_fav.is_none() {
+                            favicon_hints.entry(domain.clone()).or_insert_with(|| {
+                                (
+                                    doc.final_url.clone(),
+                                    doc.favicon_url.clone(),
+                                    allow_publish && !doc.noindex,
+                                )
+                            });
+                        }
+                        let vr = VerifiedResult {
                             url: doc.url,
                             final_url: doc.final_url,
                             title: doc.title,
@@ -1377,7 +1391,7 @@ impl VineyardNode {
                             body_text: doc.body_text,
                             content_hash: doc.content_hash,
                             language: doc.language,
-                            favicon_data_uri: None,
+                            favicon_data_uri: cached_fav,
                             discovered_via: DiscoverySource::LocalProvider,
                             provider_name: Some(provider_name),
                             verified_live: true,
@@ -1386,7 +1400,11 @@ impl VineyardNode {
                             published_to_dht: published,
                             indexed_at: now,
                             scores,
-                        });
+                        };
+                        if let Some(ref tx) = stream_tx {
+                            let _ = tx.send(SearchEvent::Result { result: vr.clone() }).await;
+                        }
+                        verified_results.push(vr);
                     }
                 }
             }

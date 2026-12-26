@@ -50,6 +50,7 @@ ring = "0.17"
 hex = "0.4"
 base64 = "0.22"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+redb = "2"
 
 # Internal workspace crates
 vineyard-core = { path = "crates/vineyard-core" }

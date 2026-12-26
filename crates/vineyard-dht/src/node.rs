@@ -6,6 +6,7 @@ use crate::transport::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use vineyard_core::record::now_unix_secs;
 use vineyard_core::{
@@ -92,6 +93,8 @@ pub struct DhtNode {
     routing: Arc<RwLock<RoutingTable>>,
     store: Arc<RwLock<DhtStore>>,
     transport: Arc<dyn DhtTransport>,
+    last_persisted_unix: Arc<AtomicU64>,
+    persist_in_flight: Arc<AtomicBool>,
 }
 
 impl DhtNode {
@@ -109,7 +112,48 @@ impl DhtNode {
             routing,
             store,
             transport,
+            last_persisted_unix: Arc::new(AtomicU64::new(now_unix_secs())),
+            persist_in_flight: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Schedule a batched incremental `redb` transaction (every 2s or 64 pending mutations)
+    /// inside `spawn_blocking` without holding the `DhtStore` write lock during disk I/O!
+    fn maybe_schedule_persist(&self) {
+        let now = now_unix_secs();
+        let last = self.last_persisted_unix.load(Ordering::Relaxed);
+        let (db_opt, pending_len) = {
+            let s = self.store.read().expect("store lock");
+            (s.db_handle(), s.pending_disk_op_count())
+        };
+        let Some(db) = db_opt else {
+            return;
+        };
+        if pending_len == 0 || (pending_len < 64 && now.saturating_sub(last) < 2) {
+            return;
+        }
+        if self
+            .persist_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let ops = {
+            let mut s = self.store.write().expect("store lock");
+            s.take_pending_disk_ops()
+        };
+        if ops.is_empty() {
+            self.persist_in_flight.store(false, Ordering::Release);
+            return;
+        }
+        let last_persisted = self.last_persisted_unix.clone();
+        let in_flight = self.persist_in_flight.clone();
+        tokio::task::spawn_blocking(move || {
+            DhtStore::apply_disk_ops(&db, &ops);
+            last_persisted.store(now_unix_secs(), Ordering::Relaxed);
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     pub fn node_id(&self) -> DhtKey {
@@ -178,8 +222,8 @@ impl DhtNode {
         {
             let mut store = self.store.write().expect("store lock");
             store.put_document(record.clone())?;
-            store.persist_to_disk();
         }
+        self.maybe_schedule_persist();
 
         // Collect unique target peers closest to the document, keyword, and semantic keys
         let mut target_keys = vec![DhtKey::document(&record.url)];
@@ -256,8 +300,8 @@ impl DhtNode {
         {
             let mut store = self.store.write().expect("store lock");
             store.put_favicon(favicon.clone())?;
-            store.persist_to_disk();
         }
+        self.maybe_schedule_persist();
         let key = DhtKey::favicon(&favicon.domain);
         let peers = self
             .routing
