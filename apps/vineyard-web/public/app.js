@@ -12,6 +12,7 @@ const $ = (id) => document.getElementById(id);
 
 const LOCAL_NODES_KEY = "vineyard_linked_nodes_v2";
 const ACTIVE_NODE_KEY = "vineyard_active_node_v2";
+const ACCOUNT_TOKEN_KEY = "vineyard_account_token_v1";
 const NODE_SESSION_PREFIX = "vineyard_node_session_v1_";
 
 const HOSTED_NODE_ID = "vineyard-public-dht";
@@ -100,13 +101,44 @@ function nodeHeaders(node) {
   return headers;
 }
 
+function getAccountToken() {
+  try {
+    return localStorage.getItem(ACCOUNT_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function setAccountToken(token) {
+  try {
+    if (token) localStorage.setItem(ACCOUNT_TOKEN_KEY, token);
+    else localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+  } catch {}
+}
+
+function accountHeaders(includeJson = false) {
+  const h = {};
+  if (includeJson) h["content-type"] = "application/json";
+  const tok = getAccountToken();
+  if (tok) h["authorization"] = `Bearer ${tok}`;
+  return h;
+}
+
 // --- vineyard.grexie.com Passkey Account Auth (solid:db) ---
 async function refreshAccountSession() {
   try {
-    const resp = await fetch("/v1/auth/me", { credentials: "same-origin" });
+    const resp = await fetch("/v1/auth/me", {
+      credentials: "same-origin",
+      headers: accountHeaders(false),
+    });
     if (!resp.ok) return;
     const data = await resp.json();
-    state.user = data.authenticated ? data.user : null;
+    if (data.authenticated && data.user) {
+      state.user = data.user;
+    } else {
+      state.user = null;
+      setAccountToken("");
+    }
     updateAccountUI();
     if (state.user) {
       await syncLinkedNodesFromAccount();
@@ -200,6 +232,7 @@ async function registerVineyardPasskey(username) {
     const fin = await finishResp.json();
     if (!finishResp.ok) throw new Error(fin.error || `HTTP ${finishResp.status}`);
 
+    if (fin.token) setAccountToken(fin.token);
     state.user = fin.user;
     updateAccountUI();
     await syncLinkedNodesFromAccount();
@@ -250,6 +283,7 @@ async function loginVineyardPasskey() {
     const fin = await finishResp.json();
     if (!finishResp.ok) throw new Error(fin.error || `HTTP ${finishResp.status}`);
 
+    if (fin.token) setAccountToken(fin.token);
     state.user = fin.user;
     updateAccountUI();
     await syncLinkedNodesFromAccount();
@@ -261,7 +295,12 @@ async function loginVineyardPasskey() {
 }
 
 async function logoutVineyard() {
-  await fetch("/v1/auth/logout", { method: "POST", credentials: "same-origin" });
+  await fetch("/v1/auth/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: accountHeaders(false),
+  });
+  setAccountToken("");
   state.user = null;
   updateAccountUI();
   renderNodesList();
@@ -270,7 +309,10 @@ async function logoutVineyard() {
 
 async function syncLinkedNodesFromAccount() {
   try {
-    const resp = await fetch("/v1/nodes", { credentials: "same-origin" });
+    const resp = await fetch("/v1/nodes", {
+      credentials: "same-origin",
+      headers: accountHeaders(false),
+    });
     if (!resp.ok) return;
     const data = await resp.json();
     const remote = (data.nodes || []).map((n) => ({
@@ -477,7 +519,7 @@ async function executeSearch(query) {
       const enqResp = await fetch(`/v1/nodes/${encodeURIComponent(node.id)}/search`, {
         method: "POST",
         credentials: "same-origin",
-        headers: { "content-type": "application/json" },
+        headers: accountHeaders(true),
         body: JSON.stringify(payload),
       });
       const enqData = await enqResp.json();
@@ -489,7 +531,7 @@ async function executeSearch(query) {
         await new Promise((r) => setTimeout(r, 250));
         const pollResp = await fetch(
           `/v1/nodes/${encodeURIComponent(node.id)}/jobs/${encodeURIComponent(enqData.job_id)}`,
-          { credentials: "same-origin" }
+          { credentials: "same-origin", headers: accountHeaders(false) }
         );
         const pollData = await pollResp.json();
         if (!pollResp.ok) throw new Error(pollData.error || `HTTP ${pollResp.status}`);
@@ -672,6 +714,7 @@ function renderNodesList() {
         await fetch(`/v1/nodes/${encodeURIComponent(node.id)}`, {
           method: "DELETE",
           credentials: "same-origin",
+          headers: accountHeaders(false),
         });
       }
       state.nodes = state.nodes.filter((n) => n.id !== node.id);
@@ -767,7 +810,7 @@ async function init() {
         const resp = await fetch("/v1/nodes", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "content-type": "application/json" },
+          headers: accountHeaders(true),
           body: JSON.stringify({ label, url, auth_method: authMethod }),
         });
         if (resp.ok) {

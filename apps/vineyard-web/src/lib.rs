@@ -31,7 +31,8 @@ use wasi::http::types::{
 const DB_TABLE: &str = "vineyard_web";
 const SESSION_COOKIE: &str = "vineyard_session";
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const SESSION_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Stay signed in until explicit Sign Out (1-year sliding TTL).
+const SESSION_TTL_MS: u64 = 365 * 24 * 3600 * 1000;
 const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 
 struct VineyardWebApp;
@@ -90,7 +91,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
         let headers = request.headers();
         let host_hdr = get_header(&headers, "host").unwrap_or_else(|| "vineyard.grexie.com".into());
         let proto_hdr = get_header(&headers, "x-forwarded-proto").unwrap_or_default();
-        let cookie_hdr = get_header(&headers, "cookie");
+        let cookie_hdr = get_joined_header(&headers, "cookie", "; ");
         let auth_hdr = get_header(&headers, "authorization");
         let rp_id = resolve_rp_id(&host_hdr);
         let is_https = proto_hdr.eq_ignore_ascii_case("https")
@@ -1419,6 +1420,21 @@ fn get_header(headers: &Fields, name: &str) -> Option<String> {
         .into_iter()
         .next()
         .and_then(|v| String::from_utf8(v).ok())
+}
+
+/// Join multi-value HTTP/2 headers (e.g. `cookie:` split across frames by Safari).
+fn get_joined_header(headers: &Fields, name: &str, sep: &str) -> Option<String> {
+    let vals: Vec<String> = headers
+        .get(&name.to_string())
+        .into_iter()
+        .filter_map(|v| String::from_utf8(v).ok())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.join(sep))
+    }
 }
 
 fn read_body(req: IncomingRequest, max_bytes: usize) -> Vec<u8> {
