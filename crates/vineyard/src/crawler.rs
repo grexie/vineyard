@@ -338,11 +338,57 @@ pub enum CrawlTickOutcome {
     YieldedToForeground,
     BudgetExhausted,
     FrontierEmpty,
+    WaitingForPoliteness,
     RobotsDisallowed(String),
     BackoffTriggered { domain: String, retry_after_secs: u64 },
     Unchanged(String),
     Published(String),
     Skipped(String),
+}
+
+/// Curated diverse public open-web starting hubs so a fresh `vineyardd` begins crawling
+/// immediately across many independent domains without stalling on external seed APIs.
+const DEFAULT_BOOTSTRAP_SEEDS: &[&str] = &[
+    "https://en.wikipedia.org/wiki/Portal:Technology",
+    "https://en.wikipedia.org/wiki/Portal:Science",
+    "https://en.wikipedia.org/wiki/Portal:Mathematics",
+    "https://en.wikipedia.org/wiki/Portal:History",
+    "https://www.rust-lang.org/",
+    "https://webassembly.org/",
+    "https://developer.mozilla.org/en-US/docs/Web",
+    "https://www.w3.org/TR/",
+    "https://datatracker.ietf.org/",
+    "https://www.rfc-editor.org/",
+    "https://arxiv.org/list/cs.DC/recent",
+    "https://docs.python.org/3/",
+    "https://go.dev/doc/",
+    "https://ziglang.org/documentation/master/",
+    "https://sqlite.org/docs.html",
+    "https://www.postgresql.org/docs/current/",
+    "https://www.kernel.org/doc/html/latest/",
+    "https://news.ycombinator.com/",
+    "https://lobste.rs/",
+    "https://grexie.com/",
+];
+
+const MAX_FRONTIER_URLS_PER_DOMAIN: usize = 32;
+const MAX_VISITED_URLS: usize = 50_000;
+
+fn is_crawlable_html_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let path_lower = u.path().to_ascii_lowercase();
+    const SKIP_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif", ".css", ".js",
+        ".mjs", ".cjs", ".map", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pdf", ".zip", ".tar",
+        ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".mp3", ".mp4", ".webm", ".ogg", ".wav",
+        ".mov", ".avi", ".wasm", ".solid", ".json", ".xml", ".rss", ".atom", ".dmg", ".exe",
+    ];
+    !SKIP_EXTS.iter().any(|ext| path_lower.ends_with(ext))
 }
 
 /// Autonomous background crawler owned by a `VineyardNode`.
@@ -351,6 +397,8 @@ pub struct AutonomousCrawler {
     node_id_hex: String,
     frontier: Mutex<VecDeque<FrontierTask>>,
     in_frontier: Mutex<HashSet<String>>,
+    visited_urls: Mutex<HashSet<String>>,
+    domain_queued_counts: Mutex<HashMap<String, usize>>,
     robots_cache: Mutex<HashMap<String, CachedRobots>>,
     domain_state: Mutex<HashMap<String, DomainState>>,
     budget: Mutex<BandwidthBudget>,
@@ -369,6 +417,8 @@ impl AutonomousCrawler {
             node_id_hex,
             frontier: Mutex::new(VecDeque::new()),
             in_frontier: Mutex::new(HashSet::new()),
+            visited_urls: Mutex::new(HashSet::new()),
+            domain_queued_counts: Mutex::new(HashMap::new()),
             robots_cache: Mutex::new(HashMap::new()),
             domain_state: Mutex::new(HashMap::new()),
             budget: Mutex::new(budget),
@@ -384,19 +434,32 @@ impl AutonomousCrawler {
         &self.cfg
     }
 
-    /// Enqueue a public URL into the autonomous crawl frontier (deduplicated & bounded).
+    /// Enqueue a public URL into the autonomous crawl frontier (deduplicated, filtered for HTML,
+    /// and capped per domain so the frontier fans out across diverse public websites).
     pub fn enqueue_url(&self, raw_url: &str, policy: RevisitPolicy) -> bool {
+        if !is_crawlable_html_url(raw_url) {
+            return false;
+        }
         let Ok(canonical) = normalize_url(raw_url) else {
             return false;
         };
         let Ok(domain) = normalize_domain(&canonical) else {
             return false;
         };
-        let mut seen = self.in_frontier.lock().expect("frontier seen lock");
-        let mut q = self.frontier.lock().expect("frontier queue lock");
-        if q.len() >= self.cfg.max_frontier_urls || !seen.insert(canonical.clone()) {
+        if self.visited_urls.lock().expect("visited lock").contains(&canonical) {
             return false;
         }
+        let mut seen = self.in_frontier.lock().expect("frontier seen lock");
+        let mut q = self.frontier.lock().expect("frontier queue lock");
+        let mut dom_counts = self.domain_queued_counts.lock().expect("domain counts lock");
+        let dom_count = dom_counts.get(&domain).copied().unwrap_or(0);
+        if q.len() >= self.cfg.max_frontier_urls
+            || dom_count >= MAX_FRONTIER_URLS_PER_DOMAIN
+            || !seen.insert(canonical.clone())
+        {
+            return false;
+        }
+        *dom_counts.entry(domain.clone()).or_insert(0) += 1;
         q.push_back(FrontierTask {
             url: canonical,
             domain,
@@ -463,16 +526,27 @@ impl AutonomousCrawler {
         }
 
         let now = now_unix_secs();
-        let Some(task) = self.pop_next_ready_task(now) else {
-            return CrawlTickOutcome::FrontierEmpty;
+        let task = match self.pop_next_ready_task(now) {
+            PopResult::Ready(t) => t,
+            PopResult::WaitingForPoliteness => return CrawlTickOutcome::WaitingForPoliteness,
+            PopResult::Empty => return CrawlTickOutcome::FrontierEmpty,
         };
+
+        // Mark URL as visited (bounded) so dead/non-HTML links aren't re-fetched in a loop
+        {
+            let mut visited = self.visited_urls.lock().expect("visited lock");
+            if visited.len() >= MAX_VISITED_URLS {
+                visited.clear();
+            }
+            visited.insert(task.url.clone());
+        }
 
         // Check local domain blocklist before touching the network
         if node.is_domain_blocked(&task.domain) || node.dht().is_tombstoned(&task.url) {
             return CrawlTickOutcome::Skipped(task.url);
         }
 
-        // Fetch / evaluate `robots.txt` for politeness
+        // Fetch / evaluate `robots.txt` for politeness (bounded 4s timeout)
         let mut domain_delay = self.cfg.default_politeness_delay_secs;
         if self.cfg.respect_robots_txt {
             let rules = self.get_or_fetch_robots(node, &task.domain).await;
@@ -488,7 +562,7 @@ impl AutonomousCrawler {
             }
         }
 
-        // Acquire short-lived advisory lease + politeness window for this domain
+        // Refresh short-lived advisory lease + politeness window (incorporating robots Crawl-delay)
         {
             let mut map = self.domain_state.lock().expect("domain state lock");
             let st = map.entry(task.domain.clone()).or_default();
@@ -501,10 +575,15 @@ impl AutonomousCrawler {
             });
         }
 
-        // Fetch raw page via SSRF-safe fetcher
-        let raw = match node.verifier().fetch_raw(&task.url).await {
-            Ok(r) => r,
-            Err(_) => return CrawlTickOutcome::Skipped(task.url),
+        // Fetch raw page via SSRF-safe fetcher with a clean 6s background timeout
+        let raw = match tokio::time::timeout(
+            Duration::from_secs(6),
+            node.verifier().fetch_raw(&task.url),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            _ => return CrawlTickOutcome::Skipped(task.url),
         };
         {
             let mut b = self.budget.lock().expect("budget lock");
@@ -616,19 +695,47 @@ impl AutonomousCrawler {
         let rec = node.build_signed_document_record(&doc);
         let published = node.dht().publish_document(rec).await.is_ok();
         if published {
-            self.pages_published.fetch_add(1, Ordering::Relaxed);
+            let total_pub = self.pages_published.fetch_add(1, Ordering::Relaxed) + 1;
+            if total_pub % 25 == 0 {
+                let st = self.stats();
+                eprintln!(
+                    "[vineyardd] crawler progress: crawled={} published={} frontier={} active_domains={} traffic={:.2} MiB",
+                    st.pages_crawled,
+                    st.pages_published,
+                    st.frontier_size,
+                    st.active_leases,
+                    st.monthly_bytes_used as f64 / (1024.0 * 1024.0),
+                );
+            }
         }
 
-        // Enqueue newly discovered public links (bounded cleanly)
+        // Enqueue newly discovered public links, prioritizing cross-domain links so the
+        // autonomous crawler fans out organically across many independent websites!
         if let Ok(base) = Url::parse(&doc.final_url) {
-            for href in doc.links.iter().take(16) {
+            let mut cross_domain: Vec<String> = Vec::new();
+            let mut same_domain: Vec<String> = Vec::new();
+            for href in doc.links.iter().take(64) {
                 if let Ok(mut joined) = base.join(href) {
                     joined.set_fragment(None);
-                    if matches!(joined.scheme(), "http" | "https") {
-                        let policy = RevisitPolicy::infer_from_url(joined.as_str());
-                        self.enqueue_url(joined.as_str(), policy);
+                    if !is_crawlable_html_url(joined.as_str()) {
+                        continue;
+                    }
+                    let link_dom = normalize_domain(joined.as_str()).unwrap_or_default();
+                    if link_dom.is_empty() {
+                        continue;
+                    }
+                    if link_dom != task.domain {
+                        if cross_domain.len() < 16 {
+                            cross_domain.push(joined.to_string());
+                        }
+                    } else if same_domain.len() < 8 {
+                        same_domain.push(joined.to_string());
                     }
                 }
+            }
+            for u in cross_domain.into_iter().chain(same_domain.into_iter()) {
+                let policy = RevisitPolicy::infer_from_url(&u);
+                self.enqueue_url(&u, policy);
             }
         }
 
@@ -648,86 +755,115 @@ impl AutonomousCrawler {
         }
     }
 
-    /// Spawn the cooperative background crawling loop on Tokio.
+    /// Spawn the cooperative multi-worker background crawling loop on Tokio.
     ///
-    /// When the local frontier is empty, periodically pulls a small batch of open public web URLs
-    /// from Common Crawl's CDX index (plus Wikipedia/open technical seeds if CDX is busy) so
-    /// newly started `vineyardd` nodes begin growing the Vineyard DHT politely out of the box.
+    /// - Immediately seeds the frontier with diverse open public web hubs at startup so crawling
+    ///   begins within seconds (zero 5-minute stall waiting on external CDX endpoints).
+    /// - Runs 4 concurrent domain-polite workers across independent domains, strictly obeying
+    ///   `robots.txt`, per-domain politeness delays, the 4 Mbps bandwidth ceiling, and automatic
+    ///   yielding whenever interactive foreground searches run.
+    /// - Periodically tops up the frontier from Common Crawl's CDX index when frontier depth is low.
     pub fn spawn_background_loop(self: Arc<Self>, node: Arc<VineyardNode>) {
         if !self.cfg.enabled {
             return;
         }
-        tokio::spawn(async move {
-            eprintln!(
-                "[vineyardd] autonomous background crawler active (ceiling={:.1} Mbps, duty={:.0}%, monthly_cap={} GiB)",
-                self.cfg.bandwidth_ceiling_bps as f64 / 1_000_000.0,
-                self.cfg.duty_cycle * 100.0,
-                self.cfg.monthly_byte_cap / (1024 * 1024 * 1024),
-            );
-            const CC_SEED_PATTERNS: &[&str] = &[
-                "rust-lang.org/*",
-                "webassembly.org/*",
-                "en.wikipedia.org/wiki/Distributed_hash_table",
-                "developer.mozilla.org/en-US/docs/WebAssembly/*",
-                "w3.org/TR/*",
-                "ietf.org/*",
-            ];
-            let cc = vineyard_providers::CommonCrawlProvider::new();
-            let mut seed_cursor = 0usize;
-            let mut last_seed_attempt: Option<Instant> = None;
+        // Immediately seed diverse public hubs so the crawler gets moving right away
+        let mut seeded = 0usize;
+        for url in DEFAULT_BOOTSTRAP_SEEDS {
+            if self.enqueue_url(url, RevisitPolicy::infer_from_url(url)) {
+                seeded += 1;
+            }
+        }
+        eprintln!(
+            "[vineyardd] autonomous background crawler active (workers=4, ceiling={:.1} Mbps, duty={:.0}%, monthly_cap={} GiB, bootstrap_seeds={seeded})",
+            self.cfg.bandwidth_ceiling_bps as f64 / 1_000_000.0,
+            self.cfg.duty_cycle * 100.0,
+            self.cfg.monthly_byte_cap / (1024 * 1024 * 1024),
+        );
 
-            loop {
-                match self.crawl_next_one(&node).await {
-                    CrawlTickOutcome::Published(_) | CrawlTickOutcome::Unchanged(_) => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Background Common Crawl frontier top-up task (runs independently so slow CDX never blocks crawling)
+        {
+            let crawler = self.clone();
+            let node_ref = node.clone();
+            tokio::spawn(async move {
+                const CC_SEED_PATTERNS: &[&str] = &[
+                    "developer.mozilla.org/en-US/docs/WebAssembly/*",
+                    "rust-lang.org/*",
+                    "webassembly.org/*",
+                    "w3.org/TR/*",
+                    "ietf.org/*",
+                    "sqlite.org/*",
+                ];
+                let cc = vineyard_providers::CommonCrawlProvider::new();
+                let mut cursor = 0usize;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                    if node_ref.active_foreground_searches() > 0 {
+                        continue;
                     }
-                    CrawlTickOutcome::YieldedToForeground => {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    if crawler.stats().frontier_size >= 120 {
+                        continue;
                     }
-                    CrawlTickOutcome::FrontierEmpty => {
-                        let should_seed = last_seed_attempt
-                            .map(|t| t.elapsed() >= Duration::from_secs(300))
-                            .unwrap_or(true);
-                        if should_seed && node.active_foreground_searches() == 0 {
-                            last_seed_attempt = Some(Instant::now());
-                            let pattern = CC_SEED_PATTERNS[seed_cursor % CC_SEED_PATTERNS.len()];
-                            seed_cursor = seed_cursor.wrapping_add(1);
-                            match cc.fetch_seed_urls(pattern, 16).await {
-                                Ok(urls) if !urls.is_empty() => {
-                                    let mut added = 0usize;
-                                    for u in urls {
-                                        if self.enqueue_url(&u, RevisitPolicy::infer_from_url(&u)) {
-                                            added += 1;
-                                        }
-                                    }
-                                    if added > 0 {
-                                        eprintln!(
-                                            "[vineyardd] seeded autonomous crawler frontier with {added} Common Crawl URLs ({pattern})"
-                                        );
-                                    }
-                                }
-                                _ => {}
+                    let pattern = CC_SEED_PATTERNS[cursor % CC_SEED_PATTERNS.len()];
+                    cursor = cursor.wrapping_add(1);
+                    if let Ok(urls) = cc.fetch_seed_urls(pattern, 20).await {
+                        let mut added = 0usize;
+                        for u in urls {
+                            if crawler.enqueue_url(&u, RevisitPolicy::infer_from_url(&u)) {
+                                added += 1;
                             }
                         }
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                    }
-                    CrawlTickOutcome::BudgetExhausted => {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                    }
-                    _ => {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if added > 0 {
+                            eprintln!(
+                                "[vineyardd] seeded autonomous crawler frontier with {added} Common Crawl URLs ({pattern})"
+                            );
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+
+        // Spawn 4 cooperative concurrent workers (each atomically claims a distinct ready domain)
+        for worker_idx in 0..4usize {
+            let crawler = self.clone();
+            let node_ref = node.clone();
+            tokio::spawn(async move {
+                // Slight stagger on startup so workers spread out cleanly
+                tokio::time::sleep(Duration::from_millis((worker_idx as u64) * 350)).await;
+                loop {
+                    match crawler.crawl_next_one(&node_ref).await {
+                        CrawlTickOutcome::Published(_) | CrawlTickOutcome::Unchanged(_) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        CrawlTickOutcome::YieldedToForeground => {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        CrawlTickOutcome::WaitingForPoliteness => {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        CrawlTickOutcome::FrontierEmpty | CrawlTickOutcome::BudgetExhausted => {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        _ => {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+            });
+        }
     }
 
-    fn pop_next_ready_task(&self, now_unix: u64) -> Option<FrontierTask> {
+    fn pop_next_ready_task(&self, now_unix: u64) -> PopResult {
         let mut q = self.frontier.lock().expect("frontier queue lock");
-        let domain_map = self.domain_state.lock().expect("domain state lock");
+        if q.is_empty() {
+            return PopResult::Empty;
+        }
+        let mut domain_map = self.domain_state.lock().expect("domain state lock");
         let len = q.len();
         for _ in 0..len {
-            let task = q.pop_front()?;
+            let Some(task) = q.pop_front() else {
+                break;
+            };
             let domain_ready = domain_map
                 .get(&task.domain)
                 .map(|st| {
@@ -740,21 +876,32 @@ impl AutonomousCrawler {
                 })
                 .unwrap_or(true);
             if task.due_at <= now_unix && domain_ready {
+                // Reserve this domain immediately under the lock so concurrent workers pick
+                // different domains and strictly respect per-domain politeness!
+                let st = domain_map.entry(task.domain.clone()).or_default();
+                st.next_allowed_at =
+                    now_unix.saturating_add(self.cfg.default_politeness_delay_secs);
                 self.in_frontier
                     .lock()
                     .expect("frontier seen lock")
                     .remove(&task.url);
-                return Some(task);
+                let mut dom_counts = self.domain_queued_counts.lock().expect("domain counts lock");
+                if let Some(c) = dom_counts.get_mut(&task.domain) {
+                    *c = c.saturating_sub(1);
+                }
+                return PopResult::Ready(task);
             }
             q.push_back(task);
         }
-        None
+        PopResult::WaitingForPoliteness
     }
 
     fn requeue_task(&self, task: FrontierTask) {
         let mut seen = self.in_frontier.lock().expect("frontier seen lock");
         let mut q = self.frontier.lock().expect("frontier queue lock");
         if q.len() < self.cfg.max_frontier_urls && seen.insert(task.url.clone()) {
+            let mut dom_counts = self.domain_queued_counts.lock().expect("domain counts lock");
+            *dom_counts.entry(task.domain.clone()).or_insert(0) += 1;
             q.push_back(task);
         }
     }
@@ -770,8 +917,13 @@ impl AutonomousCrawler {
             }
         }
         let robots_url = format!("https://{domain}/robots.txt");
-        let rules = match node.verifier().fetch_raw(&robots_url).await {
-            Ok(raw) if (200..300).contains(&raw.http_status) => {
+        let rules = match tokio::time::timeout(
+            Duration::from_secs(4),
+            node.verifier().fetch_raw(&robots_url),
+        )
+        .await
+        {
+            Ok(Ok(raw)) if (200..300).contains(&raw.http_status) => {
                 let text = String::from_utf8_lossy(&raw.body);
                 RobotsRules::parse(&text)
             }
@@ -786,4 +938,10 @@ impl AutonomousCrawler {
         );
         rules
     }
+}
+
+enum PopResult {
+    Ready(FrontierTask),
+    WaitingForPoliteness,
+    Empty,
 }

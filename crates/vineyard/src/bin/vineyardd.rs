@@ -997,9 +997,18 @@ async fn run_ws_session(
                                                 .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
                                                 .map_err(|e| e.to_string())
                                         }
-                                        "dht_stats" => Ok(
-                                            serde_json::to_value(n.dht_stats()).unwrap_or(Value::Null)
-                                        ),
+                                        "dht_stats" => {
+                                            let mut stats_val =
+                                                serde_json::to_value(n.dht_stats()).unwrap_or(Value::Null);
+                                            if let Some(obj) = stats_val.as_object_mut() {
+                                                obj.insert(
+                                                    "crawler".into(),
+                                                    serde_json::to_value(n.crawler_stats())
+                                                        .unwrap_or(Value::Null),
+                                                );
+                                            }
+                                            Ok(stats_val)
+                                        }
                                         other => Err(format!("unknown rpc op '{other}'")),
                                     };
                                     let frame = match res {

@@ -1344,6 +1344,21 @@ impl VineyardNode {
                             published = true;
                             published_count += 1;
                         }
+                        // Organically feed public outbound hyperlinks extracted from this
+                        // verified public page into the autonomous crawler frontier (never queries!)
+                        if let Ok(base) = Url::parse(&doc.final_url) {
+                            for href in doc.links.iter().take(8) {
+                                if let Ok(mut joined) = base.join(href) {
+                                    joined.set_fragment(None);
+                                    if matches!(joined.scheme(), "http" | "https") {
+                                        self.crawler.enqueue_url(
+                                            joined.as_str(),
+                                            RevisitPolicy::infer_from_url(joined.as_str()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if seen_urls.insert(doc.url.clone()) {
