@@ -798,16 +798,32 @@ impl DhtStore {
 
         list.push(entry);
 
-        // Keep top entries preferring independent attestations, then weight, then recency
+        // Keep top entries preferring independent attestations, then weight, then recency.
+        // Fast O(N) single-element eviction without sorting or hashing when `atts` is empty!
         if list.len() > max_total {
-            list.sort_by(|a, b| {
-                let aa = att_count_for(&a.url, &a.content_hash, atts);
-                let ba = att_count_for(&b.url, &b.content_hash, atts);
-                ba.cmp(&aa)
-                    .then_with(|| b.weight.cmp(&a.weight))
-                    .then_with(|| b.indexed_at.cmp(&a.indexed_at))
-            });
-            list.truncate(max_total);
+            if atts.is_empty() {
+                if let Some((worst_idx, _)) = list
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| (p.weight, p.indexed_at))
+                {
+                    list.swap_remove(worst_idx);
+                }
+            } else {
+                if let Some((worst_idx, _)) = list
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| {
+                        (
+                            att_count_for(&p.url, &p.content_hash, atts),
+                            p.weight,
+                            p.indexed_at,
+                        )
+                    })
+                {
+                    list.swap_remove(worst_idx);
+                }
+            }
         }
     }
 }
