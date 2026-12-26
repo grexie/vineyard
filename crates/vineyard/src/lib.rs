@@ -15,6 +15,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod crawler;
 #[cfg(feature = "native-plugin")]
 pub mod native_plugin;
 pub mod node;
@@ -26,11 +27,18 @@ pub use auth::{
     VerifyPasskeyRequest,
 };
 pub use client::{VineyardClient, VineyardSearchClient};
+pub use crawler::{
+    AutonomousCrawler, CrawlLease, CrawlTickOutcome, CrawlerConfig, CrawlerStats, RevisitPolicy,
+    RobotsRules, DEFAULT_CRAWL_BANDWIDTH_BPS, DEFAULT_CRAWL_MONTHLY_BYTES,
+};
 #[cfg(feature = "native-plugin")]
 pub use native_plugin::{
     SolidVineyardPlugin, VineyardNativeConfig, VINEYARD_INTERFACE_ID, VINEYARD_WIT_SOURCE,
 };
-pub use node::{SearchEvent, SearchMode, SearchOptions, SearchResponse, VineyardConfig, VineyardNode};
+pub use node::{
+    detect_direct_domain_or_url, CrawlOptions, CrawlResponse, SearchEvent, SearchMode,
+    SearchOptions, SearchResponse, VineyardConfig, VineyardNode,
+};
 pub use policy::LocalPolicy;
 pub use verifier::{
     InMemoryPageFetcher, PageFetcher, RawFetchedPage, SolidSandboxReport, SolidVerifier,

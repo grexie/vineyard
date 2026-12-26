@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use tokio::net::TcpStream;
 use vineyard_core::{
-    AttestationRecord, DeletionTombstone, DocumentRecord, IndexNamespace, PostingEntry, Result,
-    VineyardError,
+    AttestationRecord, DeletionTombstone, DocumentRecord, FaviconRecord, IndexNamespace,
+    PostingEntry, Result, VineyardError,
 };
 
 /// Wire RPC request sent between Vineyard DHT peers.
@@ -41,6 +41,10 @@ pub enum DhtRpcRequest {
         sender: PeerInfo,
         tombstone: DeletionTombstone,
     },
+    PutFavicon {
+        sender: PeerInfo,
+        favicon: FaviconRecord,
+    },
     GetPostings {
         namespace: IndexNamespace,
         key: DhtKey,
@@ -49,6 +53,9 @@ pub enum DhtRpcRequest {
         key: DhtKey,
     },
     GetAttestations {
+        key: DhtKey,
+    },
+    GetFavicon {
         key: DhtKey,
     },
 }
@@ -71,6 +78,9 @@ pub enum DhtRpcResponse {
     },
     Attestations {
         records: Vec<AttestationRecord>,
+    },
+    Favicon {
+        record: Option<FaviconRecord>,
     },
     Error {
         message: String,
@@ -309,6 +319,15 @@ pub(crate) fn dispatch_rpc_on_store(
                 },
             }
         }
+        DhtRpcRequest::PutFavicon { sender, favicon } => {
+            routing.write().expect("rt lock").upsert(sender);
+            match store.write().expect("store lock").put_favicon(favicon) {
+                Ok(()) => DhtRpcResponse::Ack { node_id: local_id },
+                Err(e) => DhtRpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         DhtRpcRequest::GetPostings { namespace, key } => {
             let entries = store.read().expect("store lock").get_postings(namespace, &key);
             DhtRpcResponse::Postings { entries }
@@ -320,6 +339,10 @@ pub(crate) fn dispatch_rpc_on_store(
         DhtRpcRequest::GetAttestations { key } => {
             let records = store.read().expect("store lock").get_attestations(&key);
             DhtRpcResponse::Attestations { records }
+        }
+        DhtRpcRequest::GetFavicon { key } => {
+            let record = store.read().expect("store lock").get_favicon(&key);
+            DhtRpcResponse::Favicon { record }
         }
     }
 }

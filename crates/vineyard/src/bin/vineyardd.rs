@@ -28,8 +28,8 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use url::Url;
 use vineyard::{
-    AuthConfig, AuthManager, PasskeyCredential, RateLimiter, SearchOptions, VerifyPasskeyRequest,
-    VineyardConfig, VineyardNode,
+    AuthConfig, AuthManager, CrawlOptions, PasskeyCredential, RateLimiter, SearchEvent,
+    SearchOptions, VerifyPasskeyRequest, VineyardConfig, VineyardNode,
 };
 use vineyard_dht::transport::DhtRpcHandler;
 use vineyard_dht::DhtRpcRequest;
@@ -59,6 +59,16 @@ struct VerifyBody {
 #[derive(Deserialize)]
 struct PublishBody {
     url: String,
+}
+
+#[derive(Deserialize)]
+struct CrawlBody {
+    #[serde(alias = "domain")]
+    url: String,
+    #[serde(default)]
+    max_pages: Option<usize>,
+    #[serde(default)]
+    max_depth: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +112,25 @@ async fn main() -> anyhow::Result<()> {
     let mut light_mode = std::env::var("VINEYARD_LIGHT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let mut data_dir: Option<std::path::PathBuf> = std::env::var("VINEYARD_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    let mut max_disk_percent: f64 = std::env::var("VINEYARD_MAX_DISK_PERCENT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10.0);
+    let mut enable_crawl = std::env::var("VINEYARD_CRAWL")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")))
+        .unwrap_or(true);
+    let mut crawl_mbps: f64 = std::env::var("VINEYARD_CRAWL_MBPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4.0);
+    let mut crawl_monthly_gb: u64 = std::env::var("VINEYARD_CRAWL_MONTHLY_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(648);
     let mut connect_hub = std::env::var("VINEYARD_CONNECT").ok().filter(|s| !s.trim().is_empty());
     let mut node_name = std::env::var("VINEYARD_NAME")
         .ok()
@@ -175,6 +204,31 @@ async fn main() -> anyhow::Result<()> {
                 node_name = args[i + 1].clone();
                 i += 2;
             }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--max-disk-percent" if i + 1 < args.len() => {
+                max_disk_percent = args[i + 1].parse().unwrap_or(10.0);
+                i += 2;
+            }
+            "--crawl" => {
+                enable_crawl = true;
+                i += 1;
+            }
+            "--no-crawl" => {
+                enable_crawl = false;
+                i += 1;
+            }
+            "--crawl-mbps" if i + 1 < args.len() => {
+                crawl_mbps = args[i + 1].parse().unwrap_or(4.0);
+                enable_crawl = true;
+                i += 2;
+            }
+            "--crawl-monthly-gb" if i + 1 < args.len() => {
+                crawl_monthly_gb = args[i + 1].parse().unwrap_or(648);
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -187,22 +241,31 @@ async fn main() -> anyhow::Result<()> {
     if light_mode {
         cfg.dht.store = vineyard_dht::DhtStoreConfig::lightweight();
     }
+    cfg.dht.store.data_dir = data_dir;
+    cfg.dht.store.max_disk_percent = max_disk_percent.clamp(0.1, 50.0);
+    cfg.crawler.enabled = enable_crawl && !hosted_low_cost;
+    cfg.crawler.bandwidth_ceiling_bps = (crawl_mbps.clamp(0.1, 100.0) * 1_000_000.0) as u64;
+    cfg.crawler.monthly_byte_cap = crawl_monthly_gb.saturating_mul(1024 * 1024 * 1024);
     cfg.dht.advertise_endpoint =
         advertise_endpoint.unwrap_or_else(|| format!("http://{bind_addr}"));
 
     let node = VineyardNode::new(cfg)?;
+    node.start_autonomous_crawler();
     if !bootstrap_peers.is_empty() {
         let count = node.dht().bootstrap(&bootstrap_peers).await;
         eprintln!("[vineyardd] bootstrapped against {count} peer responses");
     }
 
     let providers = node.list_providers();
+    let dstats = node.dht_stats();
     eprintln!(
-        "[vineyardd] listening on http://{bind_addr} (node_id={}, hosted_low_cost={}, auth_required={}, local_providers={})",
+        "[vineyardd] listening on http://{bind_addr} (node_id={}, hosted_low_cost={}, auth_required={}, local_providers={}, lru_cap_gib={:.1}, crawl={})",
         &node.dht().node_id().to_hex()[..16],
         hosted_low_cost,
         auth_cfg.require_auth,
-        providers.len()
+        providers.len(),
+        dstats.index_byte_cap as f64 / (1024.0 * 1024.0 * 1024.0),
+        node.crawler_stats().enabled,
     );
 
     let first_passkey = auth_cfg.passkeys.first().cloned();
@@ -367,6 +430,26 @@ async fn handle_authed(
             },
             Err(msg) => error_response(StatusCode::BAD_REQUEST, &msg),
         },
+        (Method::POST, "/v1/crawl") => match read_json::<CrawlBody>(req).await {
+            Ok(body) => {
+                let mut opts = CrawlOptions::default();
+                if let Some(mp) = body.max_pages {
+                    opts.max_pages = mp;
+                }
+                if let Some(md) = body.max_depth {
+                    opts.max_depth = md;
+                }
+                if state.hosted_low_cost {
+                    opts.max_pages = opts.max_pages.clamp(1, 6);
+                    opts.max_depth = opts.max_depth.clamp(0, 1);
+                }
+                match state.node.crawl_domain(&body.url, opts).await {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(e) => error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+                }
+            }
+            Err(msg) => error_response(StatusCode::BAD_REQUEST, &msg),
+        },
         (Method::POST, "/v1/search/stream") => match read_json::<SearchBody>(req).await {
             Ok(mut body) => {
                 if state.hosted_low_cost {
@@ -402,6 +485,9 @@ async fn handle_authed(
         },
         (Method::GET, "/v1/providers") => json_response(StatusCode::OK, &state.node.list_providers()),
         (Method::GET, "/v1/dht/stats") => json_response(StatusCode::OK, &state.node.dht_stats()),
+        (Method::GET, "/v1/crawler/stats") => {
+            json_response(StatusCode::OK, &state.node.crawler_stats())
+        }
         (Method::GET, "/v1/dht/manifest") => {
             json_response(StatusCode::OK, &state.node.dht_manifest())
         }
@@ -504,6 +590,12 @@ fn print_usage() {
            --passkey <CRED_ID:PUBKEY_HEX>  Register authorized ES256/Ed25519 Passkey credential\n\
            --connect <HUB_URL>             Connect outbound to vineyard.grexie.com (no inbound ports)\n\
            --name <NODE_NAME>              Node label advertised over --connect (default: machine hostname)\n\
+           --data-dir <PATH>               Persistent LRU DHT index directory\n\
+           --max-disk-percent <PCT>        Max % of hosting disk used by local LRU index (default: 10)\n\
+           --crawl                         Enable polite autonomous background web crawler (default: on)\n\
+           --no-crawl                      Disable autonomous background web crawling\n\
+           --crawl-mbps <MBPS>             Background crawl bandwidth ceiling in Mbps (default: 4.0)\n\
+           --crawl-monthly-gb <GB>         Monthly background crawl data cap in GiB (default: 648)\n\
            --allow-origin <ORIGIN>         Allow browser CORS origin (e.g. https://vineyard.grexie.com)\n\
          \n\
          LOCAL PLUGGABLE PROVIDERS (credentials stay strictly on this host):\n\
@@ -640,74 +732,136 @@ async fn run_ws_session(
     });
     ws_write_frame(&mut stream, 0x1, &serde_json::to_vec(&reg)?).await?;
 
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>)>(64);
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
-    ping_interval.tick().await; // skip immediate first tick
 
-    loop {
-        tokio::select! {
-            frame_res = ws_read_frame(&mut stream) => {
-                let Some((opcode, payload)) = frame_res? else {
-                    break;
-                };
-                match opcode {
-                    0x8 => {
-                        let _ = ws_write_frame(&mut stream, 0x8, &[]).await;
+    // Dedicated cancel-safe WebSocket writer task (handles outbound search/RPC frames + 25s Pings)
+    let writer_handle = tokio::spawn(async move {
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+        ping_interval.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    match maybe_msg {
+                        Some((op, payload)) => {
+                            if ws_write_frame(&mut writer, op, &payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    // RFC 6455 Ping answered natively by solid-daemon host (0 Wasm fuel, 0 DB RCU!)
+                    if ws_write_frame(&mut writer, 0x9, b"ping").await.is_err() {
                         break;
                     }
-                    0x9 => {
-                        // Reply to server Ping with Pong
-                        ws_write_frame(&mut stream, 0xA, &payload).await?;
+                }
+            }
+        }
+    });
+
+    while let Some((opcode, payload)) = ws_read_frame(&mut reader).await? {
+        match opcode {
+            0x8 => {
+                let _ = out_tx.send((0x8, Vec::new())).await;
+                break;
+            }
+            0x9 => {
+                let _ = out_tx.send((0xA, payload)).await;
+            }
+            0xA => {} // Pong
+            0x1 => {
+                let Ok(msg) = serde_json::from_slice::<Value>(&payload) else {
+                    continue;
+                };
+                match msg["type"].as_str().unwrap_or("") {
+                    "node_registered" => {
+                        eprintln!(
+                            "[vineyardd] WebSocket connected to {hub} as '{}' (zero-poll WSS active)",
+                            msg["node_id"].as_str().unwrap_or(node_name)
+                        );
                     }
-                    0xA => {} // Pong
-                    0x1 => {
-                        let Ok(msg) = serde_json::from_slice::<Value>(&payload) else {
-                            continue;
-                        };
-                        match msg["type"].as_str().unwrap_or("") {
-                            "node_registered" => {
-                                eprintln!(
-                                    "[vineyardd] WebSocket connected to {hub} as '{}' (zero-poll WSS active)",
-                                    msg["node_id"].as_str().unwrap_or(node_name)
-                                );
-                            }
-                            "node_error" => {
-                                anyhow::bail!(
-                                    "hub rejected node registration: {}",
-                                    msg["error"].as_str().unwrap_or("unknown")
-                                );
-                            }
-                            "search_request" => {
-                                let req_id = msg["req_id"].as_str().unwrap_or("").to_string();
-                                let reply_conn = msg["reply_conn"].as_str().unwrap_or("").to_string();
-                                let query = msg["query"].as_str().unwrap_or("").to_string();
-                                let opts: SearchOptions = serde_json::from_value(msg["options"].clone())
-                                    .unwrap_or_default();
-                                let n = node.clone();
-                                let tx = out_tx.clone();
+                    "node_error" => {
+                        writer_handle.abort();
+                        anyhow::bail!(
+                            "hub rejected node registration: {}",
+                            msg["error"].as_str().unwrap_or("unknown")
+                        );
+                    }
+                    "search_request" => {
+                        let req_id = msg["req_id"].as_str().unwrap_or("").to_string();
+                        let reply_conn = msg["reply_conn"].as_str().unwrap_or("").to_string();
+                        let query = msg["query"].as_str().unwrap_or("").to_string();
+                        let opts: SearchOptions = serde_json::from_value(msg["options"].clone())
+                            .unwrap_or_default();
+                        eprintln!("[vineyardd] WSS search {req_id} received");
+                        let n = node.clone();
+                        let tx = out_tx.clone();
                                 tokio::spawn(async move {
                                     let started = tokio::time::Instant::now();
-                                    match n.search(&query, opts).await {
-                                        Ok(resp) => {
-                                            let count = resp.results.len();
-                                            // Stream EVERY verified result (with FULL body_text!) as its own WS frame
-                                            for r in &resp.results {
+                                    let (ev_tx, mut ev_rx) = mpsc::channel::<SearchEvent>(32);
+                                    let stream_tx = tx.clone();
+                                    let stream_req_id = req_id.clone();
+                                    let stream_reply_conn = reply_conn.clone();
+                                    let fwd = tokio::spawn(async move {
+                                        let mut streamed = 0usize;
+                                        while let Some(ev) = ev_rx.recv().await {
+                                            if let SearchEvent::Result { result } = ev {
+                                                streamed += 1;
                                                 let item_frame = json!({
                                                     "type": "search_result",
-                                                    "req_id": req_id,
-                                                    "reply_conn": reply_conn,
-                                                    "result": r,
+                                                    "req_id": stream_req_id,
+                                                    "reply_conn": stream_reply_conn,
+                                                    "result": result,
                                                 });
                                                 if let Ok(bytes) = serde_json::to_vec(&item_frame) {
-                                                    let _ = tx.send((0x1, bytes)).await;
+                                                    let _ = stream_tx.send((0x1, bytes)).await;
                                                 }
                                             }
+                                        }
+                                        streamed
+                                    });
+                                    match n.search_stream(&query, opts, ev_tx).await {
+                                        Ok(resp) => {
+                                            let count = fwd.await.unwrap_or(resp.results.len());
+                                            // Share compact public DHT records (NEVER the query!)
+                                            // for verified public pages published to the DHT
+                                            let dht_sync: Vec<Value> = if resp.privacy_class.allows_dht_publish() {
+                                                resp.results
+                                                    .iter()
+                                                    .filter(|r| r.published_to_dht)
+                                                    .take(12)
+                                                    .map(|r| {
+                                                        let terms: Vec<String> = vineyard::core::extract_terms(
+                                                            &format!("{} {}", r.title, r.excerpt),
+                                                            16,
+                                                        )
+                                                        .into_iter()
+                                                        .map(|(t, _)| t)
+                                                        .collect();
+                                                        json!({
+                                                            "url": r.final_url,
+                                                            "title": r.title,
+                                                            "excerpt": r.excerpt,
+                                                            "content_hash": r.content_hash,
+                                                            "language": r.language,
+                                                            "terms": terms,
+                                                            "indexed_at": r.indexed_at,
+                                                            "favicon_data_uri": r.favicon_data_uri,
+                                                        })
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            };
                                             let done_frame = json!({
                                                 "type": "search_complete",
                                                 "req_id": req_id,
                                                 "reply_conn": reply_conn,
                                                 "ok": true,
                                                 "dht_stats": n.dht_stats(),
+                                                "dht_sync": dht_sync,
                                                 "response": {
                                                     "query": resp.query,
                                                     "privacy_class": resp.privacy_class,
@@ -730,6 +884,7 @@ async fn run_ws_session(
                                             }
                                         }
                                         Err(e) => {
+                                            let _ = fwd.await;
                                             eprintln!("[vineyardd] WSS search {req_id} failed: {e}");
                                             let err_frame = json!({
                                                 "type": "search_complete",
@@ -745,22 +900,112 @@ async fn run_ws_session(
                                     }
                                 });
                             }
-                            _ => {}
-                        }
-                    }
+                            "rpc_request" => {
+                                let req_id = msg["req_id"].as_str().unwrap_or("").to_string();
+                                let op = msg["op"].as_str().unwrap_or("").to_string();
+                                let payload = msg["payload"].clone();
+                                let n = node.clone();
+                                let tx = out_tx.clone();
+                                tokio::spawn(async move {
+                                    let started = tokio::time::Instant::now();
+                                    let res: std::result::Result<Value, String> = match op.as_str() {
+                                        "search" => {
+                                            let q = payload["query"].as_str().unwrap_or("");
+                                            let opts: SearchOptions =
+                                                serde_json::from_value(payload["options"].clone())
+                                                    .unwrap_or_default();
+                                            n.search(q, opts)
+                                                .await
+                                                .map(|mut r| {
+                                                    cap_results_for_rpc(&mut r.results);
+                                                    serde_json::to_value(r).unwrap_or(Value::Null)
+                                                })
+                                                .map_err(|e| e.to_string())
+                                        }
+                                        "crawl" => {
+                                            let target = payload["url"]
+                                                .as_str()
+                                                .or_else(|| payload["domain"].as_str())
+                                                .unwrap_or("");
+                                            let opts = CrawlOptions {
+                                                max_pages: payload["max_pages"]
+                                                    .as_u64()
+                                                    .map(|v| v as usize)
+                                                    .unwrap_or(12),
+                                                max_depth: payload["max_depth"]
+                                                    .as_u64()
+                                                    .map(|v| v as usize)
+                                                    .unwrap_or(2),
+                                            };
+                                            n.crawl_domain(target, opts)
+                                                .await
+                                                .map(|mut r| {
+                                                    cap_results_for_rpc(&mut r.pages);
+                                                    serde_json::to_value(r).unwrap_or(Value::Null)
+                                                })
+                                                .map_err(|e| e.to_string())
+                                        }
+                                        "verify_url" => {
+                                            let url = payload["url"].as_str().unwrap_or("");
+                                            let hash = payload["expected_content_hash"].as_str();
+                                            n.verify_url(url, hash)
+                                                .await
+                                                .map(|mut r| {
+                                                    truncate_string_chars(&mut r.body_text, 65_536);
+                                                    serde_json::to_value(r).unwrap_or(Value::Null)
+                                                })
+                                                .map_err(|e| e.to_string())
+                                        }
+                                        "publish_url" => {
+                                            let url = payload["url"].as_str().unwrap_or("");
+                                            n.publish_url(url)
+                                                .await
+                                                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                                                .map_err(|e| e.to_string())
+                                        }
+                                        "dht_stats" => Ok(
+                                            serde_json::to_value(n.dht_stats()).unwrap_or(Value::Null)
+                                        ),
+                                        other => Err(format!("unknown rpc op '{other}'")),
+                                    };
+                                    let frame = match res {
+                                        Ok(val) => {
+                                            eprintln!(
+                                                "[vineyardd] MCP rpc '{op}' {req_id} ok in {}ms",
+                                                started.elapsed().as_millis()
+                                            );
+                                            json!({
+                                                "type": "rpc_reply",
+                                                "req_id": req_id,
+                                                "final": true,
+                                                "ok": true,
+                                                "response": val,
+                                            })
+                                        }
+                                        Err(err) => {
+                                            eprintln!("[vineyardd] MCP rpc '{op}' {req_id} err: {err}");
+                                            json!({
+                                                "type": "rpc_reply",
+                                                "req_id": req_id,
+                                                "final": true,
+                                                "ok": false,
+                                                "error": err,
+                                            })
+                                        }
+                                    };
+                                    if let Ok(bytes) = serde_json::to_vec(&frame) {
+                                        let _ = tx.send((0x1, bytes)).await;
+                                    }
+                                });
+                            }
                     _ => {}
                 }
             }
-            Some((op, payload)) = out_rx.recv() => {
-                ws_write_frame(&mut stream, op, &payload).await?;
-            }
-            _ = ping_interval.tick() => {
-                // RFC 6455 Ping answered natively by solid-daemon host (0 Wasm fuel, 0 DB RCU!)
-                ws_write_frame(&mut stream, 0x9, b"ping").await?;
-            }
+            _ => {}
         }
     }
 
+    writer_handle.abort();
     Ok(())
 }
 
@@ -907,5 +1152,23 @@ impl<S: AsyncWrite + Unpin> hyper::rt::Write for HyperIo<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Keep full `body_text` on every MCP RPC result while staying safely below Solid Hosted's
+/// 512 KiB WebSocket frame cap and 400 KiB transient `solid:db` fallback cap.
+fn cap_results_for_rpc(results: &mut [vineyard::core::VerifiedResult]) {
+    if results.is_empty() {
+        return;
+    }
+    let max_chars = (240_000 / results.len()).min(32_768);
+    for r in results.iter_mut() {
+        truncate_string_chars(&mut r.body_text, max_chars);
+    }
+}
+
+fn truncate_string_chars(s: &mut String, max_chars: usize) {
+    if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(byte_idx);
     }
 }

@@ -59,6 +59,10 @@ impl DhtKey {
         Self::namespaced(IndexNamespace::Temporal, &epoch_hour.to_string())
     }
 
+    pub fn favicon(normalized_domain: &str) -> Self {
+        Self::namespaced(IndexNamespace::Favicon, &normalized_domain.to_ascii_lowercase())
+    }
+
     /// Kademlia XOR distance metric.
     pub fn xor_distance(&self, other: &Self) -> [u8; 32] {
         let mut out = [0u8; 32];

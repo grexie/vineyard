@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WEB_DIR="$ROOT_DIR/apps/vineyard-web"
 
+echo "Syncing canonical Agent Skill and install scripts..."
+cp "$ROOT_DIR/skills/vineyard/SKILL.md" "$WEB_DIR/public/SKILL.md"
+cp "$ROOT_DIR/scripts/install.sh" "$WEB_DIR/public/install.sh"
+cp "$ROOT_DIR/scripts/install.ps1" "$WEB_DIR/public/install.ps1"
+
 echo "Building apps/vineyard-web (wasm32-wasip2)..."
 cargo build \
   --manifest-path "$WEB_DIR/Cargo.toml" \

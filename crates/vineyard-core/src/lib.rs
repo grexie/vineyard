@@ -13,8 +13,9 @@ pub use error::{Result, VineyardError};
 pub use privacy::{classify_query_privacy, QueryPrivacyClass, QueryPrivacyReport};
 pub use record::{
     AttestationRecord, AttestationStatus, DeletionTombstone, DiscoverySource, DocumentRecord,
-    DomainRecord, ExtractedDocument, IndexNamespace, ManifestRecord, PostingEntry, ShardRef,
-    VerifiedResult, VINEYARD_EXTRACTOR_VERSION, VINEYARD_RECORD_VERSION,
+    DomainRecord, ExtractedDocument, FaviconRecord, IndexNamespace, ManifestRecord, PostingEntry,
+    ShardRef, VerifiedResult, MAX_FAVICON_DATA_URI_BYTES, VINEYARD_EXTRACTOR_VERSION,
+    VINEYARD_RECORD_VERSION,
 };
 pub use scoring::{
     detect_prompt_injection, CandidateScores, HeuristicScorer, Scorer, ScoringContext,

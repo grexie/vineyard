@@ -28,42 +28,68 @@ use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
 };
 
-const DB_TABLE: &str = "vineyard_web";
+mod mcp;
+mod oauth;
+mod skill_render;
+
+pub(crate) const DB_TABLE: &str = "vineyard_web";
 const SESSION_COOKIE: &str = "vineyard_session";
+const SEARCH_SESSION_COOKIE: &str = "vineyard_search_session";
 const MAX_BODY_BYTES: usize = 512 * 1024;
 /// Stay signed in until explicit Sign Out (1-year sliding TTL).
 const SESSION_TTL_MS: u64 = 365 * 24 * 3600 * 1000;
+/// Short-lived search-only session exchanged from `/auth/<token>/search?q=...` (15 minutes).
+const SEARCH_SESSION_TTL_MS: u64 = 15 * 60 * 1000;
 const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 
 struct VineyardWebApp;
 wasi::http::proxy::export!(VineyardWebApp);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionInfo {
+pub(crate) struct SessionInfo {
+    pub user_id: String,
+    pub username: String,
+    pub credential_id: String,
+    pub public_key_hex: Option<String>,
+    pub expires_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SearchTokenMeta {
+    token_id: String,
+    token_hash: String,
+    label: String,
     user_id: String,
     username: String,
-    credential_id: String,
-    public_key_hex: Option<String>,
+    max_daily_queries: u32,
+    created_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SearchOnlySession {
+    user_id: String,
+    username: String,
+    token_id: String,
     expires_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LinkedNode {
-    id: String,
-    label: String,
-    url: String,
-    auth_method: String,
+pub(crate) struct LinkedNode {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub auth_method: String,
     #[serde(default = "default_direct_kind")]
-    kind: String, // "direct" | "outbound"
+    pub kind: String, // "direct" | "outbound"
     #[serde(default)]
-    online: bool,
+    pub online: bool,
     #[serde(default)]
-    last_seen_ms: u64,
+    pub last_seen_ms: u64,
     #[serde(default)]
-    dht_stats: Option<Value>,
+    pub dht_stats: Option<Value>,
     #[serde(default)]
-    providers: Vec<Value>,
-    created_ms: u64,
+    pub providers: Vec<Value>,
+    pub created_ms: u64,
 }
 
 fn default_direct_kind() -> String {
@@ -71,14 +97,14 @@ fn default_direct_kind() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct HostedDocRecord {
-    url: String,
-    title: String,
-    excerpt: String,
-    content_hash: String,
-    language: String,
-    terms: Vec<String>,
-    indexed_at: u64,
+pub(crate) struct HostedDocRecord {
+    pub url: String,
+    pub title: String,
+    pub excerpt: String,
+    pub content_hash: String,
+    pub language: String,
+    pub terms: Vec<String>,
+    pub indexed_at: u64,
 }
 
 impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
@@ -95,18 +121,49 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
         let proto_hdr = get_header(&headers, "x-forwarded-proto").unwrap_or_default();
         let cookie_hdr = get_joined_header(&headers, "cookie", "; ");
         let auth_hdr = get_header(&headers, "authorization");
+        let accept_hdr = get_header(&headers, "accept");
         let rp_id = resolve_rp_id(&host_hdr);
         let is_https = proto_hdr.eq_ignore_ascii_case("https")
             || (!rp_id.eq_ignore_ascii_case("localhost") && rp_id != "127.0.0.1");
+        let origin = format!("{}://{}", if is_https { "https" } else { "http" }, rp_id);
 
         if matches!(method, Method::Options) {
-            send_empty(response_out, 204);
+            let cors = Fields::new();
+            let _ = cors.set(&"access-control-allow-origin".to_string(), &[b"*".to_vec()]);
+            let _ = cors.set(
+                &"access-control-allow-methods".to_string(),
+                &[b"GET, POST, DELETE, OPTIONS".to_vec()],
+            );
+            let _ = cors.set(
+                &"access-control-allow-headers".to_string(),
+                &[b"content-type, authorization, mcp-session-id, mcp-protocol-version".to_vec()],
+            );
+            send_bytes(response_out, 204, cors, &[]);
             return;
         }
 
-        // Static assets & health
+        // Static assets, Agent Skills & health
         if matches!(method, Method::Get | Method::Head) {
             match path {
+                "/.well-known/skills/index.json" => {
+                    skill_render::serve_skills_index(response_out, &origin);
+                    return;
+                }
+                "/SKILL.md"
+                | "/skill"
+                | "/skills"
+                | "/skill/SKILL.md"
+                | "/skills/vineyard/SKILL.md"
+                | "/.well-known/skills/vineyard/SKILL.md"
+                | "/.well-known/agent-skills/vineyard/SKILL.md" => {
+                    skill_render::serve_skill(
+                        response_out,
+                        accept_hdr.as_deref(),
+                        query_str,
+                        &origin,
+                    );
+                    return;
+                }
                 "/health" | "/healthz" => {
                     let u = db::usage();
                     send_json(
@@ -144,8 +201,25 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     );
                     return;
                 }
-                "/" | "/index.html" => {
+                "/" | "/index.html" | "/search" => {
                     serve_public_file(response_out, "index.html", "text/html; charset=utf-8");
+                    return;
+                }
+                "/opensearch.xml" => {
+                    serve_opensearch_xml(response_out, &origin);
+                    return;
+                }
+                p if p.starts_with("/auth/") && p.ends_with("/search") => {
+                    let raw_tok = p
+                        .trim_start_matches("/auth/")
+                        .trim_end_matches("/search")
+                        .trim_matches('/');
+                    handle_authenticated_search_redirect(
+                        response_out,
+                        raw_tok,
+                        query_str,
+                        is_https,
+                    );
                     return;
                 }
                 "/styles.css" => {
@@ -156,8 +230,20 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     serve_public_file(response_out, "app.js", "application/javascript; charset=utf-8");
                     return;
                 }
+                "/oauth.js" => {
+                    serve_public_file(response_out, "oauth.js", "application/javascript; charset=utf-8");
+                    return;
+                }
                 "/favicon.svg" => {
                     serve_public_file(response_out, "favicon.svg", "image/svg+xml");
+                    return;
+                }
+                "/install.sh" => {
+                    serve_public_file(response_out, "install.sh", "text/x-shellscript; charset=utf-8");
+                    return;
+                }
+                "/install.ps1" => {
+                    serve_public_file(response_out, "install.ps1", "text/plain; charset=utf-8");
                     return;
                 }
                 _ => {}
@@ -165,6 +251,36 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
         }
 
         let body = read_body(request, MAX_BODY_BYTES);
+
+        // OAuth 2.1 + PKCE + Dynamic Client Registration for MCP Clients (Passkey browser redirect)
+        if oauth::is_oauth_route(path) {
+            oauth::handle_oauth(
+                &method,
+                path,
+                query_str,
+                &origin,
+                auth_hdr.as_deref(),
+                cookie_hdr.as_deref(),
+                &body,
+                response_out,
+            );
+            return;
+        }
+
+        // Passkey-gated Streamable HTTP MCP Server (`/mcp`, `/v1/mcp/tokens*`, `/.well-known/oauth-protected-resource*`)
+        if mcp::is_mcp_route(path) {
+            mcp::handle_mcp(
+                &method,
+                path,
+                &origin,
+                auth_hdr.as_deref(),
+                cookie_hdr.as_deref(),
+                &body,
+                response_out,
+            );
+            return;
+        }
+
         let session = load_session(cookie_hdr.as_deref(), auth_hdr.as_deref());
 
         match (&method, path) {
@@ -518,6 +634,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                         200,
                         &json!({
                             "authenticated": true,
+                            "search_only": false,
                             "auth_required": false,
                             "hosted_low_cost": true,
                             "user": {
@@ -529,18 +646,170 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                         }),
                         None,
                     );
+                } else if let Some((ss, raw_ss_tok)) = load_search_only_session(cookie_hdr.as_deref()) {
+                    // Search-only session exchanged from `/auth/<SEARCH_TOKEN>/search?q=...`:
+                    // exposes ONLY online private node routing info — zero account or token access!
+                    let nodes: Vec<Value> = load_user_nodes(&ss.user_id)
+                        .into_iter()
+                        .filter(|n| n.kind == "outbound")
+                        .map(|n| {
+                            json!({
+                                "id": n.id,
+                                "label": n.label,
+                                "kind": n.kind,
+                                "online": n.online,
+                                "providers": n.providers,
+                            })
+                        })
+                        .collect();
+                    send_json(
+                        response_out,
+                        200,
+                        &json!({
+                            "authenticated": false,
+                            "search_only": true,
+                            "search_ws_token": raw_ss_tok,
+                            "search_username": ss.username,
+                            "search_nodes": nodes,
+                            "auth_required": false,
+                            "hosted_low_cost": true,
+                        }),
+                        None,
+                    );
                 } else {
                     send_json(
                         response_out,
                         200,
                         &json!({
                             "authenticated": false,
+                            "search_only": false,
                             "auth_required": false,
                             "hosted_low_cost": true,
                         }),
                         None,
                     );
                 }
+            }
+
+            // --- Dedicated Revocable Search Access Tokens (Passkey-Protected) ---
+            (Method::Get, "/v1/search-tokens") => {
+                let Some(sess) = session else {
+                    send_error(response_out, 401, "passkey sign-in required");
+                    return;
+                };
+                let tokens: Vec<Value> = list_user_search_tokens(&sess.user_id)
+                    .into_iter()
+                    .map(|t| {
+                        json!({
+                            "token_id": t.token_id,
+                            "label": t.label,
+                            "scope": "search_only",
+                            "max_daily_queries": t.max_daily_queries,
+                            "created_ms": t.created_ms,
+                        })
+                    })
+                    .collect();
+                send_json(response_out, 200, &json!({ "tokens": tokens }), None);
+            }
+
+            (Method::Post, "/v1/search-tokens") => {
+                let Some(sess) = session else {
+                    send_error(response_out, 401, "passkey sign-in required");
+                    return;
+                };
+                #[derive(Deserialize, Default)]
+                struct Req {
+                    label: Option<String>,
+                    max_daily_queries: Option<u32>,
+                }
+                let req = serde_json::from_slice::<Req>(&body).unwrap_or_default();
+                let label = req
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Browser Search")
+                    .chars()
+                    .take(48)
+                    .collect::<String>();
+                let max_daily_queries = req.max_daily_queries.unwrap_or(500).clamp(10, 5000);
+
+                // Cryptographically random 256-bit opaque search-only token (hashed server-side)
+                let raw_token = format!("vys_{}", random_b64url(32));
+                let token_hash = sha256_hex(raw_token.as_bytes());
+                let token_id = format!("stok_{}", random_b64url(8));
+                let meta = SearchTokenMeta {
+                    token_id: token_id.clone(),
+                    token_hash: token_hash.clone(),
+                    label: label.clone(),
+                    user_id: sess.user_id.clone(),
+                    username: sess.username.clone(),
+                    max_daily_queries,
+                    created_ms: now_ms(),
+                };
+                let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                let _ = db::put_item(
+                    DB_TABLE,
+                    &Item {
+                        pk: format!("srchtok:{token_hash}"),
+                        sk: Some("active".into()),
+                        attributes_json: meta_json.clone(),
+                    },
+                );
+                let _ = db::put_item(
+                    DB_TABLE,
+                    &Item {
+                        pk: format!("user_srchtoks:{}", sess.user_id),
+                        sk: Some(token_id.clone()),
+                        attributes_json: meta_json,
+                    },
+                );
+                send_json(
+                    response_out,
+                    200,
+                    &json!({
+                        "token_id": token_id,
+                        "label": label,
+                        "scope": "search_only",
+                        "max_daily_queries": max_daily_queries,
+                        "search_url": format!("{origin}/auth/{raw_token}/search?q=%s"),
+                    }),
+                    None,
+                );
+            }
+
+            (Method::Delete, p) if p.starts_with("/v1/search-tokens/") => {
+                let Some(sess) = session else {
+                    send_error(response_out, 401, "passkey sign-in required");
+                    return;
+                };
+                let token_id = p.trim_start_matches("/v1/search-tokens/");
+                if let Ok(Some(item)) = db::get_item(
+                    DB_TABLE,
+                    &KeyValue {
+                        pk: format!("user_srchtoks:{}", sess.user_id),
+                        sk: Some(token_id.to_string()),
+                    },
+                    true,
+                ) {
+                    if let Ok(meta) = serde_json::from_str::<SearchTokenMeta>(&item.attributes_json) {
+                        let _ = db::delete_item(
+                            DB_TABLE,
+                            &KeyValue {
+                                pk: format!("srchtok:{}", meta.token_hash),
+                                sk: Some("active".into()),
+                            },
+                        );
+                    }
+                    let _ = db::delete_item(
+                        DB_TABLE,
+                        &KeyValue {
+                            pk: format!("user_srchtoks:{}", sess.user_id),
+                            sk: Some(token_id.to_string()),
+                        },
+                    );
+                }
+                send_json(response_out, 200, &json!({ "ok": true }), None);
             }
 
             (Method::Post, "/v1/auth/logout") => {
@@ -660,13 +929,23 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                 let conn_id = query_param(query_str, "connection_id").unwrap_or_default();
                 let ws_path = percent_decode(&query_param(query_str, "path").unwrap_or_default());
                 if ws_path.starts_with("/ws/client") {
-                    // Authenticate browser immediately if cookie/bearer is present on upgrade
+                    // Authenticate browser immediately via Passkey session OR short-lived search-only session
                     if let Some(sess) = session {
                         let key = format!("client:{}:{conn_id}", sess.user_id);
                         send_ws_reply(
                             response_out,
                             200,
                             &json!({ "type": "client_ready", "user_id": sess.user_id, "conn_id": conn_id }),
+                            Some(&key),
+                            None,
+                            None,
+                        );
+                    } else if let Some((ss, _)) = load_search_only_session(cookie_hdr.as_deref()) {
+                        let key = format!("client:{}:{conn_id}", ss.user_id);
+                        send_ws_reply(
+                            response_out,
+                            200,
+                            &json!({ "type": "client_ready", "user_id": ss.user_id, "conn_id": conn_id, "search_only": true }),
                             Some(&key),
                             None,
                             None,
@@ -714,7 +993,7 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                 let msg_type = msg["type"].as_str().unwrap_or("");
 
                 match msg_type {
-                    // 1. Browser authenticates its WebSocket with its Passkey session token
+                    // 1. Browser authenticates its WebSocket with its Passkey session token or search-only session token
                     "client_auth" => {
                         let tok = msg["token"].as_str().unwrap_or("");
                         let auth_str = format!("Bearer {tok}");
@@ -724,6 +1003,16 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                                 response_out,
                                 200,
                                 &json!({ "type": "client_ready", "user_id": sess.user_id, "conn_id": conn_id }),
+                                Some(&key),
+                                None,
+                                None,
+                            );
+                        } else if let Some(ss) = load_search_only_session_by_token(tok) {
+                            let key = format!("client:{}:{conn_id}", ss.user_id);
+                            send_ws_reply(
+                                response_out,
+                                200,
+                                &json!({ "type": "client_ready", "user_id": ss.user_id, "conn_id": conn_id, "search_only": true }),
                                 Some(&key),
                                 None,
                                 None,
@@ -906,6 +1195,10 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                             return;
                         };
                         if msg_type != "search_result" {
+                            // Persist compact verified PUBLIC DHT records & favicons (never the query!)
+                            if let Some(sync_arr) = msg["dht_sync"].as_array() {
+                                ingest_hosted_dht_sync(sync_arr);
+                            }
                             if let (Some(stats), Some(rest)) = (
                                 msg.get("dht_stats").filter(|v| !v.is_null()),
                                 k.strip_prefix("node:"),
@@ -939,8 +1232,20 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                         let mut out = msg.clone();
                         if let Some(obj) = out.as_object_mut() {
                             obj.remove("reply_conn");
+                            obj.remove("dht_sync");
                         }
                         send_ws_reply(response_out, 200, &out, None, None, Some(reply_conn));
+                    }
+
+                    // 5. Delayed MCP `rpc_reply` from private `vineyardd` (when >1.8s fast-path returned 202)
+                    "rpc_reply" => {
+                        let is_node = cur_key.as_deref().map(|k| k.starts_with("node:")).unwrap_or(false);
+                        if is_node {
+                            if let Some(req_id) = msg["req_id"].as_str().filter(|s| !s.is_empty()) {
+                                mcp::store_transient_rpc_reply(req_id, &msg);
+                            }
+                        }
+                        send_empty(response_out, 200);
                     }
 
                     _ => {
@@ -1117,13 +1422,13 @@ fn builtin_starter_docs() -> Vec<HostedDocRecord> {
     ]
 }
 
-fn load_hosted_docs() -> Vec<HostedDocRecord> {
+pub(crate) fn load_hosted_docs() -> Vec<HostedDocRecord> {
     let mut docs = builtin_starter_docs();
     if let Ok(qr) = db::query(&QueryRequest {
         table: DB_TABLE.into(),
         pk: "dht:docs".into(),
         sk_prefix: None,
-        limit: Some(100),
+        limit: Some(200),
         consistent_read: false,
     }) {
         for item in qr.items {
@@ -1137,7 +1442,103 @@ fn load_hosted_docs() -> Vec<HostedDocRecord> {
     docs
 }
 
-fn search_hosted_dht(query: &str) -> Vec<Value> {
+fn extract_host_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#', ':']).next()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+    }
+}
+
+fn load_hosted_favicon(domain: &str) -> Option<String> {
+    let item = db::get_item(
+        DB_TABLE,
+        &KeyValue {
+            pk: format!("dht:fav:{domain}"),
+            sk: Some("icon".into()),
+        },
+        false,
+    )
+    .ok()
+    .flatten()?;
+    let val: Value = serde_json::from_str(&item.attributes_json).ok()?;
+    val["data_uri"]
+        .as_str()
+        .filter(|s| s.starts_with("data:image/"))
+        .map(|s| s.to_string())
+}
+
+/// Store compact verified public document records and domain favicons contributed by private
+/// `vineyardd` crawls/discoveries into the low-cost hosted DHT (`solid:db`), never storing queries.
+fn ingest_hosted_dht_sync(items: &[Value]) {
+    let mut stored_favs: HashSet<String> = HashSet::new();
+    for entry in items.iter().take(12) {
+        let Some(url) = entry["url"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")) else {
+            continue;
+        };
+        let title = entry["title"].as_str().unwrap_or(url).chars().take(200).collect::<String>();
+        let excerpt = entry["excerpt"].as_str().unwrap_or("").chars().take(360).collect::<String>();
+        let content_hash = entry["content_hash"].as_str().unwrap_or("").to_string();
+        let language = entry["language"].as_str().unwrap_or("en").to_string();
+        let terms: Vec<String> = entry["terms"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(|s| s.to_ascii_lowercase()))
+                    .take(20)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let indexed_at = entry["indexed_at"].as_u64().unwrap_or_else(|| now_ms() / 1000);
+        let rec = HostedDocRecord {
+            url: url.to_string(),
+            title,
+            excerpt,
+            content_hash,
+            language,
+            terms,
+            indexed_at,
+        };
+        let sk = sha256_hex(url.as_bytes());
+        let _ = db::put_item(
+            DB_TABLE,
+            &Item {
+                pk: "dht:docs".into(),
+                sk: Some(sk),
+                attributes_json: serde_json::to_string(&rec).unwrap_or_default(),
+            },
+        );
+
+        if let (Some(domain), Some(fav)) = (
+            extract_host_from_url(url),
+            entry["favicon_data_uri"]
+                .as_str()
+                .filter(|s| s.starts_with("data:image/") && s.len() <= 24 * 1024),
+        ) {
+            if stored_favs.insert(domain.clone()) {
+                let _ = db::put_item(
+                    DB_TABLE,
+                    &Item {
+                        pk: format!("dht:fav:{domain}"),
+                        sk: Some("icon".into()),
+                        attributes_json: json!({
+                            "domain": domain,
+                            "data_uri": fav,
+                            "updated_ms": now_ms(),
+                        })
+                        .to_string(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn search_hosted_dht(query: &str) -> Vec<Value> {
     let q_terms: HashSet<String> = query
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
         .map(|s| s.to_ascii_lowercase())
@@ -1150,7 +1551,7 @@ fn search_hosted_dht(query: &str) -> Vec<Value> {
     let mut scored: Vec<(f64, HostedDocRecord)> = load_hosted_docs()
         .into_iter()
         .filter_map(|doc| {
-            let hay = format!("{} {} {}", doc.title, doc.excerpt, doc.terms.join(" "))
+            let hay = format!("{} {} {} {}", doc.url, doc.title, doc.excerpt, doc.terms.join(" "))
                 .to_ascii_lowercase();
             let hits = q_terms.iter().filter(|t| hay.contains(t.as_str())).count();
             if hits == 0 {
@@ -1162,11 +1563,19 @@ fn search_hosted_dht(query: &str) -> Vec<Value> {
         .collect();
 
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut fav_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     scored
         .into_iter()
         .take(8)
         .map(|(rel, doc)| {
             let comp = (0.45 * rel + 0.18 * 0.95 + 0.12 * 0.95 + 0.14 * 0.8 + 0.11 * 0.7).clamp(0.0, 1.0);
+            let favicon_data_uri = extract_host_from_url(&doc.url).and_then(|dom| {
+                fav_cache
+                    .entry(dom.clone())
+                    .or_insert_with(|| load_hosted_favicon(&dom))
+                    .clone()
+            });
             json!({
                 "url": doc.url,
                 "final_url": doc.url,
@@ -1175,6 +1584,7 @@ fn search_hosted_dht(query: &str) -> Vec<Value> {
                 "body_text": doc.excerpt,
                 "content_hash": doc.content_hash,
                 "language": doc.language,
+                "favicon_data_uri": favicon_data_uri,
                 "discovered_via": "dht_keyword",
                 "provider_name": Value::Null,
                 "verified_live": true,
@@ -1197,7 +1607,7 @@ fn search_hosted_dht(query: &str) -> Vec<Value> {
         .collect()
 }
 
-fn classify_privacy(query: &str) -> &'static str {
+pub(crate) fn classify_privacy(query: &str) -> &'static str {
     let lower = query.to_ascii_lowercase();
     for pat in [
         "sk-", "tvly-", "ghp_", "bearer ", "/users/", "/home/", "127.0.0.1", "192.168.",
@@ -1215,7 +1625,7 @@ fn classify_privacy(query: &str) -> &'static str {
     "public"
 }
 
-fn query_param(qs: &str, key: &str) -> Option<String> {
+pub(crate) fn query_param(qs: &str, key: &str) -> Option<String> {
     for pair in qs.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
@@ -1226,7 +1636,7 @@ fn query_param(qs: &str, key: &str) -> Option<String> {
     None
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -1293,7 +1703,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn load_user_nodes(user_id: &str) -> Vec<LinkedNode> {
+pub(crate) fn load_user_nodes(user_id: &str) -> Vec<LinkedNode> {
     let Ok(qr) = db::query(&QueryRequest {
         table: DB_TABLE.into(),
         pk: format!("nodes:{user_id}"),
@@ -1389,7 +1799,7 @@ fn create_session(
     Some((cookie, token))
 }
 
-fn load_session(cookie_hdr: Option<&str>, auth_hdr: Option<&str>) -> Option<SessionInfo> {
+pub(crate) fn load_session(cookie_hdr: Option<&str>, auth_hdr: Option<&str>) -> Option<SessionInfo> {
     let tok = extract_token(cookie_hdr, auth_hdr)?;
     let h = sha256_hex(tok.as_bytes());
     let item = db::get_item(
@@ -1407,6 +1817,183 @@ fn load_session(cookie_hdr: Option<&str>, auth_hdr: Option<&str>) -> Option<Sess
         return None;
     }
     Some(sess)
+}
+
+fn list_user_search_tokens(user_id: &str) -> Vec<SearchTokenMeta> {
+    let Ok(qr) = db::query(&QueryRequest {
+        table: DB_TABLE.into(),
+        pk: format!("user_srchtoks:{user_id}"),
+        sk_prefix: None,
+        limit: Some(50),
+        consistent_read: true,
+    }) else {
+        return Vec::new();
+    };
+    qr.items
+        .into_iter()
+        .filter_map(|it| serde_json::from_str::<SearchTokenMeta>(&it.attributes_json).ok())
+        .collect()
+}
+
+fn load_search_only_session(cookie_hdr: Option<&str>) -> Option<(SearchOnlySession, String)> {
+    let tok = extract_named_cookie(cookie_hdr?, SEARCH_SESSION_COOKIE)?;
+    let ss = load_search_only_session_by_token(&tok)?;
+    Some((ss, tok))
+}
+
+fn load_search_only_session_by_token(tok: &str) -> Option<SearchOnlySession> {
+    if !tok.starts_with("vyss_") {
+        return None;
+    }
+    let h = sha256_hex(tok.as_bytes());
+    let item = db::get_item(
+        DB_TABLE,
+        &KeyValue {
+            pk: format!("srchsess:{h}"),
+            sk: Some("active".into()),
+        },
+        true,
+    )
+    .ok()
+    .flatten()?;
+    let ss: SearchOnlySession = serde_json::from_str(&item.attributes_json).ok()?;
+    if ss.expires_ms <= now_ms() {
+        return None;
+    }
+    Some(ss)
+}
+
+/// Exchange a dedicated, revocable URL search token (`/auth/<SEARCH_TOKEN>/search?q=%s`) for a
+/// short-lived search-only HttpOnly cookie and immediately `302` redirect to `/search?q=...`,
+/// stripping the bearer token from subsequent navigation, history, and Referrer headers.
+fn handle_authenticated_search_redirect(
+    response_out: ResponseOutparam,
+    raw_token: &str,
+    query_str: &str,
+    is_https: bool,
+) {
+    if !raw_token.starts_with("vys_") || raw_token.len() < 24 {
+        send_error(response_out, 401, "invalid or revoked search token");
+        return;
+    }
+    let tok_hash = sha256_hex(raw_token.as_bytes());
+    let Some(item) = db::get_item(
+        DB_TABLE,
+        &KeyValue {
+            pk: format!("srchtok:{tok_hash}"),
+            sk: Some("active".into()),
+        },
+        true,
+    )
+    .ok()
+    .flatten() else {
+        send_error(response_out, 401, "invalid or revoked search token");
+        return;
+    };
+    let Ok(meta) = serde_json::from_str::<SearchTokenMeta>(&item.attributes_json) else {
+        send_error(response_out, 401, "invalid search token metadata");
+        return;
+    };
+
+    // Enforce per-token daily query ceiling (no query content is ever stored — counter only)
+    let day_bucket = now_ms() / (24 * 3600 * 1000);
+    let quota_pk = format!("srchquota:{}:{day_bucket}", meta.token_id);
+    let used_today: u32 = db::get_item(
+        DB_TABLE,
+        &KeyValue {
+            pk: quota_pk.clone(),
+            sk: Some("count".into()),
+        },
+        false,
+    )
+    .ok()
+    .flatten()
+    .and_then(|it| serde_json::from_str::<Value>(&it.attributes_json).ok())
+    .and_then(|v| v["count"].as_u64())
+    .unwrap_or(0) as u32;
+
+    if used_today >= meta.max_daily_queries {
+        send_error(response_out, 429, "daily query limit reached for this search token");
+        return;
+    }
+    let _ = db::put_item(
+        DB_TABLE,
+        &Item {
+            pk: quota_pk,
+            sk: Some("count".into()),
+            attributes_json: json!({ "count": used_today + 1 }).to_string(),
+        },
+    );
+
+    // Mint short-lived 15-minute search-only session (no account/token/node-management scope)
+    let ss_tok = format!("vyss_{}", random_b64url(28));
+    let ss_hash = sha256_hex(ss_tok.as_bytes());
+    let ss = SearchOnlySession {
+        user_id: meta.user_id,
+        username: meta.username,
+        token_id: meta.token_id,
+        expires_ms: now_ms().saturating_add(SEARCH_SESSION_TTL_MS),
+    };
+    let _ = db::put_item(
+        DB_TABLE,
+        &Item {
+            pk: format!("srchsess:{ss_hash}"),
+            sk: Some("active".into()),
+            attributes_json: serde_json::to_string(&ss).unwrap_or_default(),
+        },
+    );
+
+    let cookie = format!(
+        "{SEARCH_SESSION_COOKIE}={ss_tok}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{}",
+        SEARCH_SESSION_TTL_MS / 1000,
+        if is_https { "; Secure" } else { "" }
+    );
+    let q_param = query_param(query_str, "q").unwrap_or_default();
+    let location = if q_param.is_empty() {
+        "/search".to_string()
+    } else {
+        format!("/search?q={q_param}")
+    };
+
+    let headers = Fields::new();
+    let _ = headers.set(&"location".to_string(), &[location.into_bytes()]);
+    let _ = headers.set(&"set-cookie".to_string(), &[cookie.into_bytes()]);
+    let _ = headers.set(&"cache-control".to_string(), &[b"no-store".to_vec()]);
+    let _ = headers.set(&"referrer-policy".to_string(), &[b"no-referrer".to_vec()]);
+    send_bytes(response_out, 302, headers, &[]);
+}
+
+fn serve_opensearch_xml(response_out: ResponseOutparam, origin: &str) {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>Vineyard</ShortName>
+  <Description>Private, community-indexed P2P search verified locally on your own node.</Description>
+  <InputEncoding>UTF-8</InputEncoding>
+  <Image width="32" height="32" type="image/svg+xml">{origin}/favicon.svg</Image>
+  <Url type="text/html" method="get" template="{origin}/search?q={{searchTerms}}"/>
+</OpenSearchDescription>"#
+    );
+    let headers = Fields::new();
+    let _ = headers.set(
+        &"content-type".to_string(),
+        &[b"application/opensearchdescription+xml; charset=utf-8".to_vec()],
+    );
+    let _ = headers.set(&"cache-control".to_string(), &[b"no-cache".to_vec()]);
+    send_bytes(response_out, 200, headers, xml.as_bytes());
+}
+
+fn extract_named_cookie(cookie_hdr: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some(v) = trimmed.strip_prefix(&prefix) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn extract_token(cookie_hdr: Option<&str>, auth_hdr: Option<&str>) -> Option<String> {
@@ -1476,19 +2063,19 @@ fn read_body(req: IncomingRequest, max_bytes: usize) -> Vec<u8> {
     out
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-fn random_b64url(len: usize) -> String {
+pub(crate) fn random_b64url(len: usize) -> String {
     let bytes = wasi::random::random::get_random_bytes(len as u64);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
@@ -1512,7 +2099,7 @@ fn serve_public_file(response_out: ResponseOutparam, rel_name: &str, content_typ
     send_bytes(response_out, 200, headers, &buf);
 }
 
-fn send_json(response_out: ResponseOutparam, status: u16, val: &Value, set_cookie: Option<&str>) {
+pub(crate) fn send_json(response_out: ResponseOutparam, status: u16, val: &Value, set_cookie: Option<&str>) {
     let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     let headers = Fields::new();
     let _ = headers.set(
@@ -1526,7 +2113,7 @@ fn send_json(response_out: ResponseOutparam, status: u16, val: &Value, set_cooki
     send_bytes(response_out, status, headers, &body);
 }
 
-fn send_error(response_out: ResponseOutparam, status: u16, msg: &str) {
+pub(crate) fn send_error(response_out: ResponseOutparam, status: u16, msg: &str) {
     send_json(response_out, status, &json!({ "error": msg }), None);
 }
 
@@ -1534,7 +2121,7 @@ fn send_empty(response_out: ResponseOutparam, status: u16) {
     send_bytes(response_out, status, Fields::new(), &[]);
 }
 
-fn send_bytes(response_out: ResponseOutparam, status: u16, headers: Fields, body: &[u8]) {
+pub(crate) fn send_bytes(response_out: ResponseOutparam, status: u16, headers: Fields, body: &[u8]) {
     let _ = headers.set(
         &"content-length".to_string(),
         &[body.len().to_string().into_bytes()],

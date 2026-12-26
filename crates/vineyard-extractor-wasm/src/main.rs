@@ -49,6 +49,8 @@ struct ExtractorOutput {
     terms: Vec<String>,
     noindex: bool,
     canonical_url: Option<String>,
+    favicon_url: Option<String>,
+    links: Vec<String>,
     fetched_at: u64,
     raw_bytes: usize,
 }
@@ -93,6 +95,8 @@ fn extract(input: ExtractorInput) -> ExtractorOutput {
     let mut description = String::new();
     let mut language = String::from("en");
     let mut canonical_url: Option<String> = None;
+    let mut favicon_url: Option<String> = None;
+    let mut links: Vec<String> = Vec::new();
 
     let body_text = if is_html {
         let lower = input.raw_body.to_ascii_lowercase();
@@ -102,7 +106,8 @@ fn extract(input: ExtractorInput) -> ExtractorOutput {
         if let Some(lang) = extract_html_lang(&input.raw_body, &lower) {
             language = lang;
         }
-        let (meta_desc, meta_noindex, meta_canon) = scan_meta_and_links(&input.raw_body);
+        let (meta_desc, meta_noindex, meta_canon, meta_icon, extracted_links) =
+            scan_meta_and_links(&input.raw_body);
         if let Some(d) = meta_desc {
             description = d;
         }
@@ -110,6 +115,8 @@ fn extract(input: ExtractorInput) -> ExtractorOutput {
             noindex = true;
         }
         canonical_url = meta_canon;
+        favicon_url = meta_icon;
+        links = extracted_links;
 
         let stripped = strip_html_to_text(&input.raw_body);
         collapse_whitespace(&decode_entities(&stripped))
@@ -149,6 +156,8 @@ fn extract(input: ExtractorInput) -> ExtractorOutput {
         terms,
         noindex,
         canonical_url,
+        favicon_url,
+        links,
         fetched_at: input.fetched_at,
         raw_bytes,
     }
@@ -193,10 +202,22 @@ fn extract_html_lang(raw: &str, lower: &str) -> Option<String> {
     }
 }
 
-fn scan_meta_and_links(raw: &str) -> (Option<String>, bool, Option<String>) {
+fn scan_meta_and_links(
+    raw: &str,
+) -> (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+) {
     let mut description: Option<String> = None;
     let mut noindex = false;
     let mut canonical: Option<String> = None;
+    let mut favicon: Option<String> = None;
+    let mut favicon_priority: u8 = 0; // 3 = svg icon, 2 = standard icon, 1 = apple-touch-icon
+    let mut links: Vec<String> = Vec::new();
+    let mut seen_links: HashSet<String> = HashSet::new();
 
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -223,16 +244,62 @@ fn scan_meta_and_links(raw: &str) -> (Option<String>, bool, Option<String>) {
                     {
                         description = Some(collapse_whitespace(&decode_entities(&content)));
                     }
-                } else if tag_lower.starts_with("<link") && canonical.is_none() {
+                } else if tag_lower.starts_with("<link") {
                     let rel = extract_attr(tag, "rel")
                         .unwrap_or_default()
                         .to_ascii_lowercase();
-                    if rel.split_whitespace().any(|r| r == "canonical") {
+                    if canonical.is_none() && rel.split_whitespace().any(|r| r == "canonical") {
                         if let Some(href) = extract_attr(tag, "href") {
                             let h = href.trim();
                             if h.starts_with("http://") || h.starts_with("https://") {
                                 canonical = Some(h.to_string());
                             }
+                        }
+                    }
+                    let is_icon = rel.split_whitespace().any(|r| r == "icon" || r == "shortcut");
+                    let is_apple = rel.split_whitespace().any(|r| r == "apple-touch-icon");
+                    if is_icon || is_apple {
+                        if let Some(href) = extract_attr(tag, "href") {
+                            let h = decode_entities(href.trim());
+                            let h_trimmed = h.trim();
+                            if !h_trimmed.is_empty() && !h_trimmed.starts_with("javascript:") {
+                                let typ = extract_attr(tag, "type")
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                let prio = if is_icon
+                                    && (typ.contains("svg")
+                                        || h_trimmed.to_ascii_lowercase().contains(".svg"))
+                                {
+                                    3
+                                } else if is_icon {
+                                    2
+                                } else {
+                                    1
+                                };
+                                if prio > favicon_priority {
+                                    favicon = Some(h_trimmed.to_string());
+                                    favicon_priority = prio;
+                                }
+                            }
+                        }
+                    }
+                } else if (tag_lower.starts_with("<a ") || tag_lower.starts_with("<a\t") || tag_lower.starts_with("<a\n"))
+                    && links.len() < 64
+                {
+                    if let Some(href) = extract_attr(tag, "href") {
+                        let decoded = decode_entities(href.trim());
+                        let h = decoded.trim();
+                        let hl = h.to_ascii_lowercase();
+                        if !h.is_empty()
+                            && !h.starts_with('#')
+                            && !hl.starts_with("javascript:")
+                            && !hl.starts_with("mailto:")
+                            && !hl.starts_with("tel:")
+                            && !hl.starts_with("data:")
+                            && h.len() <= 512
+                            && seen_links.insert(h.to_string())
+                        {
+                            links.push(h.to_string());
                         }
                     }
                 }
@@ -243,7 +310,7 @@ fn scan_meta_and_links(raw: &str) -> (Option<String>, bool, Option<String>) {
         i += 1;
     }
 
-    (description, noindex, canonical)
+    (description, noindex, canonical, favicon, links)
 }
 
 fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {

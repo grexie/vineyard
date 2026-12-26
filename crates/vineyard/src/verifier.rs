@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -18,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{lookup_host, TcpStream};
 use tokio_rustls::TlsConnector;
 use url::Url;
-use vineyard_core::record::now_unix_secs;
+use vineyard_core::record::{now_unix_secs, MAX_FAVICON_DATA_URI_BYTES};
 use vineyard_core::{normalize_url, ExtractedDocument, Result, VineyardError};
 
 /// Embedded compiled `wasm32-wasip2` untrusted HTML/text extractor component.
@@ -423,6 +424,12 @@ impl SolidVerifier {
         })
     }
 
+    /// Fetch raw HTTP bytes safely through the pinned-IP SSRF-safe fetcher (used by
+    /// `fetch_and_verify`, `fetch_favicon`, and the polite autonomous crawler for `robots.txt`).
+    pub async fn fetch_raw(&self, url: &str) -> Result<RawFetchedPage> {
+        self.fetcher.fetch(url).await
+    }
+
     /// Fetch a public URL safely and extract/hash its contents inside the Solid `wasip2` sandbox.
     pub async fn fetch_and_verify(&self, url: &str) -> Result<SolidSandboxReport> {
         let raw = self.fetcher.fetch(url).await?;
@@ -496,6 +503,129 @@ impl SolidVerifier {
             duration_ms: report.elapsed.as_millis() as u64,
         })
     }
+
+    /// Fetch a site's favicon via the SSRF-safe fetcher (zero cookies/Referer) and return
+    /// `(mime_type, data_uri)` suitable for compact caching in the Vineyard DHT (`fav:v1:<domain>`).
+    pub async fn fetch_favicon(
+        &self,
+        page_url: &str,
+        favicon_href: Option<&str>,
+    ) -> Option<(String, String)> {
+        const MAX_RAW_FAVICON_BYTES: usize = 16 * 1024;
+        let base = Url::parse(page_url).ok()?;
+
+        // Handle inline `data:image/*` icons declared directly in `<link rel="icon">`
+        if let Some(href) = favicon_href.map(str::trim) {
+            if href.starts_with("data:image/") && href.len() <= MAX_FAVICON_DATA_URI_BYTES {
+                let mime = href
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split([';', ',']).next())
+                    .unwrap_or("image/png")
+                    .to_ascii_lowercase();
+                if is_safe_favicon_mime(&mime) {
+                    return Some((mime, href.to_string()));
+                }
+            }
+        }
+
+        let mut candidates: Vec<String> = Vec::with_capacity(2);
+        if let Some(href) = favicon_href.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("data:")) {
+            if let Ok(resolved) = base.join(href) {
+                if matches!(resolved.scheme(), "http" | "https") {
+                    candidates.push(resolved.to_string());
+                }
+            }
+        }
+        if let Ok(root_ico) = base.join("/favicon.ico") {
+            let ico_str = root_ico.to_string();
+            if !candidates.contains(&ico_str) {
+                candidates.push(ico_str);
+            }
+        }
+
+        for icon_url in candidates {
+            let Ok(Ok(raw)) = tokio::time::timeout(
+                Duration::from_millis(1_200),
+                self.fetcher.fetch(&icon_url),
+            )
+            .await
+            else {
+                continue;
+            };
+            if !(200..300).contains(&raw.http_status)
+                || raw.body.is_empty()
+                || raw.body.len() > MAX_RAW_FAVICON_BYTES
+            {
+                continue;
+            }
+            let Some(mime) = detect_favicon_mime(&raw.content_type, &raw.body) else {
+                continue;
+            };
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&raw.body);
+            let data_uri = format!("data:{mime};base64,{encoded}");
+            if data_uri.len() <= MAX_FAVICON_DATA_URI_BYTES {
+                return Some((mime, data_uri));
+            }
+        }
+
+        None
+    }
+}
+
+fn is_safe_favicon_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/svg+xml"
+            | "image/png"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "image/webp"
+            | "image/jpeg"
+            | "image/gif"
+    )
+}
+
+fn detect_favicon_mime(content_type: &str, body: &[u8]) -> Option<String> {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if is_safe_favicon_mime(&ct) {
+        // Guard against HTML 404/error pages served with a misleading header or empty SVG
+        let trimmed = std::str::from_utf8(body).ok().map(str::trim_start);
+        if ct == "image/svg+xml" {
+            let s = trimmed?;
+            if !(s.starts_with("<svg") || s.starts_with("<?xml")) {
+                return None;
+            }
+        }
+        return Some(ct);
+    }
+    // Sniff magic bytes when origins return `application/octet-stream` or empty Content-Type
+    if body.len() >= 8 && &body[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png".into());
+    }
+    if body.len() >= 4 && (&body[..4] == b"\x00\x00\x01\x00" || &body[..4] == b"\x00\x00\x02\x00") {
+        return Some("image/x-icon".into());
+    }
+    if body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        return Some("image/webp".into());
+    }
+    if body.len() >= 3 && &body[..3] == b"\xff\xd8\xff" {
+        return Some("image/jpeg".into());
+    }
+    if body.len() >= 6 && (&body[..6] == b"GIF87a" || &body[..6] == b"GIF89a") {
+        return Some("image/gif".into());
+    }
+    if let Ok(s) = std::str::from_utf8(body) {
+        let t = s.trim_start();
+        if t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg")) {
+            return Some("image/svg+xml".into());
+        }
+    }
+    None
 }
 
 struct PinnedHttpResponse {

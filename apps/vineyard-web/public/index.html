@@ -5,16 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Vineyard</title>
   <meta name="description" content="Private, community-powered web search verified locally on your own node." />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=8" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=9" />
+  <link rel="search" type="application/opensearchdescription+xml" title="Vineyard" href="/opensearch.xml" />
   <meta name="referrer" content="no-referrer" />
-  <link rel="stylesheet" href="/styles.css?v=8" />
+  <link rel="stylesheet" href="/styles.css?v=10" />
 </head>
 <body class="mode-home">
   <!-- Top Bar (minimal on home; becomes classic search header when results are shown) -->
   <header class="top-bar">
     <div class="top-bar-inner">
       <a class="header-brand" href="/" id="btn-home" aria-label="Vineyard Home">
-        <img src="/favicon.svg?v=8" alt="" width="28" height="28" />
+        <img src="/favicon.svg?v=9" alt="" width="28" height="28" />
         <span>Vineyard</span>
       </a>
 
@@ -26,8 +27,8 @@
             type="search"
             id="header-search-input"
             name="q"
-            placeholder="Search the web…"
-            aria-label="Search query"
+            placeholder="Search the web or enter a domain to crawl…"
+            aria-label="Search query or domain"
             required
           />
           <button type="submit" class="search-go-btn" aria-label="Search">
@@ -37,6 +38,27 @@
       </form>
 
       <div class="top-actions">
+        <!-- Easy-to-install Browser Search Engine Buttons -->
+        <div class="browser-install-group" role="group" aria-label="Add Vineyard to your browser">
+          <button type="button" class="quiet-pill browser-pill" id="btn-install-chrome" title="Add Vineyard to Chrome">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"/>
+              <circle cx="12" cy="12" r="4"/>
+              <line x1="21.17" y1="8" x2="12" y2="8"/>
+              <line x1="3.95" y1="6.06" x2="8.54" y2="14"/>
+              <line x1="10.88" y1="21.94" x2="15.46" y2="14"/>
+            </svg>
+            <span>Chrome</span>
+          </button>
+          <button type="button" class="quiet-pill browser-pill" id="btn-install-safari" title="Add Vineyard to Safari">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"/>
+              <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>
+            </svg>
+            <span>Safari</span>
+          </button>
+        </div>
+
         <button type="button" class="quiet-pill" id="btn-open-nodes" title="Search node &amp; preferences">
           <span class="dot" id="active-node-dot"></span>
           <span id="active-node-label">Vineyard</span>
@@ -55,7 +77,7 @@
   <main class="home-stage" id="home-stage">
     <div class="home-center">
       <div class="home-logo">
-        <img src="/favicon.svg?v=8" alt="" width="44" height="44" />
+        <img src="/favicon.svg?v=9" alt="" width="44" height="44" />
         <h1>Vineyard</h1>
       </div>
 
@@ -66,8 +88,8 @@
             type="search"
             id="search-input"
             name="q"
-            placeholder="Search the web privately…"
-            aria-label="Search query"
+            placeholder="Search the web or enter a domain to crawl…"
+            aria-label="Search query or domain"
             autofocus
             required
           />
@@ -80,6 +102,7 @@
       <p class="home-tagline">
         Private, community-indexed search · verified locally · zero search history.
         <button type="button" class="link-btn" id="btn-home-settings">Connect your node</button>
+        · <a class="tagline-link" href="/SKILL.md">MCP &amp; Agent Skill</a>
       </p>
     </div>
   </main>
@@ -92,14 +115,112 @@
     </div>
   </section>
 
-  <!-- Settings, Passkey Account & Linked Nodes Modal -->
+  <!-- Add Vineyard to Chrome / Safari Modal -->
+  <div class="modal-backdrop hidden" id="install-modal" role="dialog" aria-modal="true" aria-labelledby="install-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="install-modal-title">Add Vineyard to your browser</h2>
+          <p class="modal-sub">
+            Search directly from your address bar — no extension or browser login session required.
+          </p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-install" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Browser Tabs -->
+        <div class="segmented" role="tablist" aria-label="Browser instructions">
+          <button type="button" class="seg browser-tab active" data-browser="chrome" role="tab">Chrome / Brave / Arc</button>
+          <button type="button" class="seg browser-tab" data-browser="safari" role="tab">Safari (macOS &amp; iOS)</button>
+        </div>
+
+        <!-- Two Vineyard Search URLs -->
+        <div class="section-block">
+          <h3>Public search URL</h3>
+          <p class="hint">No account required. Public DHT discovery via the Vineyard gateway.</p>
+          <div class="copy-row">
+            <code class="url-code" id="public-search-url">https://vineyard.grexie.com/search?q=%s</code>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-public-url">Copy</button>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h3>Personal search URL</h3>
+            <span class="scope-badge">Search-only token</span>
+          </div>
+          <p class="hint">
+            Routes address-bar searches straight to your own connected <code>vineyardd</code> node with a dedicated, revocable 256-bit search token (no account access). Immediately redirects to a clean <code>/search?q=…</code> URL.
+          </p>
+
+          <div id="personal-url-signed-out">
+            <div class="copy-row muted-row">
+              <code class="url-code">https://vineyard.grexie.com/auth/••••••••••/search?q=%s</code>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-install-signin">Sign in with Passkey</button>
+            </div>
+          </div>
+
+          <div id="personal-url-signed-in" class="hidden">
+            <form class="inline-form" id="mint-search-token-form">
+              <input type="text" id="search-token-label" placeholder="Device name (e.g. MacBook Chrome)" maxlength="48" required />
+              <button type="submit" class="btn btn-primary btn-sm">Generate URL</button>
+            </form>
+
+            <div id="new-search-url-wrap" class="code-box hidden" style="margin-top:0.65rem;">
+              <div class="code-head">
+                <span>Copy now — shown once (stored hashed server-side)</span>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-copy-personal-url">Copy URL</button>
+              </div>
+              <pre id="new-search-url-pre"></pre>
+            </div>
+
+            <div id="search-tokens-list" class="token-list" style="margin-top:0.65rem;"></div>
+          </div>
+        </div>
+
+        <!-- Chrome Steps -->
+        <div class="section-block install-steps" id="steps-chrome">
+          <h3>Install in Chrome</h3>
+          <ol class="steps-ol">
+            <li>Copy your <strong>Public</strong> or <strong>Personal</strong> search URL above.</li>
+            <li>
+              Open Chrome Search Engine settings:
+              <span class="inline-copy-chip">
+                <code>chrome://settings/searchEngines</code>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-chrome-settings">Copy</button>
+              </span>
+            </li>
+            <li>Under <strong>Site search</strong>, click <strong>Add</strong>.</li>
+            <li>Set Name to <code>Vineyard</code>, Shortcut to <code>@vy</code> (or <code>v</code>), and paste the URL.</li>
+            <li>Click the <strong>⋮</strong> menu next to Vineyard → <strong>Make default</strong> to search straight from the address bar.</li>
+          </ol>
+        </div>
+
+        <!-- Safari Steps -->
+        <div class="section-block install-steps hidden" id="steps-safari">
+          <h3>Install in Safari (macOS &amp; iOS)</h3>
+          <ol class="steps-ol">
+            <li>
+              <strong>Built-in Quick Website Search (no extensions):</strong> Run one search on <code>vineyard.grexie.com</code> — Safari automatically adds it under <em>Safari → Settings → Search → Manage Websites…</em>. Type <code>vineyard your query</code> directly in the address bar.
+            </li>
+            <li>
+              <strong>Personal address-bar default:</strong> Copy your <strong>Personal search URL</strong> above and paste it into a lightweight Safari custom-search extension (such as <em>xSearch</em> or <em>Custom Search Engine for Safari</em>) — no Safari login session needed.
+            </li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings, Passkey Account, MCP Server & Linked Nodes Modal -->
   <div class="modal-backdrop hidden" id="node-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal">
       <div class="modal-header">
         <div>
           <h2 id="modal-title">Vineyard Settings &amp; Nodes</h2>
           <p class="modal-sub">
-            Sign in with a Passkey to connect your private <code>vineyardd</code> node. Zero search history is stored.
+            Sign in with a Passkey to connect your private <code>vineyardd</code> node and mint MCP or browser search tokens. Zero search history is stored.
           </p>
         </div>
         <button type="button" class="icon-btn" id="btn-close-modal" aria-label="Close">✕</button>
@@ -126,6 +247,13 @@
               <button type="submit" class="btn btn-secondary btn-sm">Create Passkey</button>
             </div>
           </form>
+          <div class="code-box" style="margin-top:0.75rem;">
+            <div class="code-head">
+              <span>Install <code>vineyardd</code> (macOS / Linux — arm64 &amp; amd64)</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-install-sh-out">Copy</button>
+            </div>
+            <pre>curl -fsSL https://vineyard.grexie.com/install.sh | sh</pre>
+          </div>
         </div>
 
         <div class="section-block hidden" id="auth-signed-in">
@@ -136,12 +264,49 @@
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-logout">Sign Out</button>
           </div>
-          <div id="account-passkey-cmd-wrap" class="code-box hidden" style="margin-top:0.75rem;">
+          <div class="code-box" style="margin-top:0.75rem;">
             <div class="code-head">
-              <span>Run on your own machine to link outbound (no open ports)</span>
+              <span>1. Install <code>vineyardd</code> (macOS / Linux arm64 &amp; amd64)</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-install-sh">Copy</button>
+            </div>
+            <pre id="install-sh-cmd">curl -fsSL https://vineyard.grexie.com/install.sh | sh</pre>
+          </div>
+          <div class="code-box" style="margin-top:0.5rem;">
+            <div class="code-head">
+              <span>Windows PowerShell (amd64 &amp; arm64)</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-install-ps1">Copy</button>
+            </div>
+            <pre id="install-ps1-cmd">irm https://vineyard.grexie.com/install.ps1 | iex</pre>
+          </div>
+          <div id="account-passkey-cmd-wrap" class="code-box hidden" style="margin-top:0.6rem;">
+            <div class="code-head">
+              <span>2. Connect your node outbound (no open ports)</span>
               <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-cmd">Copy</button>
             </div>
             <pre id="passkey-cmd"></pre>
+          </div>
+
+          <!-- Passkey-Gated Streamable HTTP MCP Server -->
+          <div class="sub-section" style="margin-top:1.1rem;">
+            <div class="section-head">
+              <h3>MCP Server (<code>/mcp</code>)</h3>
+              <a class="tagline-link" href="/SKILL.md" style="font-size:0.8rem;">View SKILL.md →</a>
+            </div>
+            <p class="hint">
+              Connect AI agents to <code>https://vineyard.grexie.com/mcp</code> with a revocable personal MCP token.
+            </p>
+            <form class="inline-form" id="mint-mcp-token-form">
+              <input type="text" id="mcp-token-label" placeholder="Client label (e.g. Claude, Cursor, Pinot)" maxlength="48" required />
+              <button type="submit" class="btn btn-primary btn-sm">Mint MCP Token</button>
+            </form>
+            <div id="new-mcp-token-wrap" class="code-box hidden" style="margin-top:0.65rem;">
+              <div class="code-head">
+                <span>MCP client config (token shown once)</span>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-mcp-cfg">Copy JSON</button>
+              </div>
+              <pre id="new-mcp-cfg-pre"></pre>
+            </div>
+            <div id="mcp-tokens-list" class="token-list" style="margin-top:0.65rem;"></div>
           </div>
         </div>
 
@@ -210,6 +375,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=8"></script>
+  <script src="/app.js?v=11"></script>
 </body>
 </html>

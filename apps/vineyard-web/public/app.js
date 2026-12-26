@@ -3,7 +3,8 @@
  *
  * - Real-time WebSocket relay (`wss://vineyard.grexie.com/ws/client`) to private `vineyardd` nodes.
  * - Passkey accounts synced via `solid:db` (zero search history stored).
- * - Full verified `body_text` and trust scores accessible cleanly per result.
+ * - Dedicated revocable browser search tokens (`/auth/<token>/search?q=%s` -> 302 `/search?q=...`).
+ * - Passkey-gated MCP token management (`/mcp`) + DHT-cached favicons + domain crawl.
  */
 
 const $ = (id) => document.getElementById(id);
@@ -16,12 +17,17 @@ const HOSTED_NODE_ID = "vineyard-public-dht";
 
 const state = {
   user: null,
+  searchOnlySession: false,
+  searchWsToken: "",
   nodes: [],
   activeNodeId: HOSTED_NODE_ID,
   mode: "auto",
   lastPasskeyCommand: "",
+  lastPersonalSearchUrl: "",
+  lastMcpConfigJson: "",
   ws: null,
   wsReady: false,
+  wsConnecting: null,
   pendingSearches: new Map(),
 };
 
@@ -96,7 +102,7 @@ function loadLocalNodes() {
 }
 
 function saveLocalNodes() {
-  const extras = state.nodes.filter((n) => !n.builtin);
+  const extras = state.nodes.filter((n) => !n.builtin && !n.ephemeralSearchNode);
   localStorage.setItem(LOCAL_NODES_KEY, JSON.stringify(extras));
   localStorage.setItem(ACTIVE_NODE_KEY, state.activeNodeId || HOSTED_NODE_ID);
 }
@@ -123,28 +129,69 @@ function nodeHeaders(node) {
   return headers;
 }
 
+function looksLikeDomainOrUrl(input) {
+  const q = String(input || "").trim();
+  if (!q || /\s/.test(q) || q.includes("@")) return false;
+  if (/^https?:\/\//i.test(q)) return true;
+  const host = q.split(/[/?#]/)[0];
+  if (!host.includes(".") || host.includes(":")) return false;
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1].toLowerCase();
+  if (!/^[a-z]{2,24}$/.test(tld)) return false;
+  const nonDomains = new Set([
+    "txt", "json", "toml", "yaml", "yml", "lock", "css", "js", "ts", "tsx", "jsx",
+    "html", "htm", "png", "jpg", "jpeg", "svg", "gif", "webp", "ico", "pdf", "wasm",
+    "solid", "xml", "csv", "sql", "env", "log", "zip", "tar", "gz",
+  ]);
+  return !nonDomains.has(tld);
+}
+
 // --- Real-Time WebSocket Client (ZERO polling!) ---
+function activeWsAuthToken() {
+  return getAccountToken() || state.searchWsToken || "";
+}
+
 function ensureClientWebSocket() {
-  if (!state.user) return Promise.reject(new Error("Passkey sign-in required"));
+  if (!state.user && !state.searchOnlySession) {
+    return Promise.reject(new Error("Passkey sign-in required"));
+  }
   if (state.ws && state.ws.readyState === WebSocket.OPEN && state.wsReady) {
     return Promise.resolve(state.ws);
   }
-  return new Promise((resolve, reject) => {
+  if (state.wsConnecting) {
+    return state.wsConnecting;
+  }
+  state.wsConnecting = new Promise((resolve, reject) => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/client`);
     state.ws = ws;
     state.wsReady = false;
     let settled = false;
 
-    const timer = setTimeout(() => {
+    const finishResolve = (val) => {
       if (!settled) {
         settled = true;
-        reject(new Error("WebSocket connection timed out"));
+        clearTimeout(timer);
+        state.wsConnecting = null;
+        resolve(val);
       }
+    };
+    const finishReject = (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        state.wsConnecting = null;
+        reject(err);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finishReject(new Error("WebSocket connection timed out"));
     }, 8000);
 
     ws.onopen = () => {
-      const tok = getAccountToken();
+      const tok = activeWsAuthToken();
       if (tok) ws.send(JSON.stringify({ type: "client_auth", token: tok }));
     };
 
@@ -157,29 +204,17 @@ function ensureClientWebSocket() {
       }
       if (msg.type === "client_ready") {
         state.wsReady = true;
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(ws);
-        }
+        finishResolve(ws);
         return;
       }
       if (msg.type === "auth_required") {
-        const tok = getAccountToken();
+        const tok = activeWsAuthToken();
         if (tok) ws.send(JSON.stringify({ type: "client_auth", token: tok }));
-        else if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error("Passkey sign-in required"));
-        }
+        else finishReject(new Error("Passkey sign-in required"));
         return;
       }
       if (msg.type === "auth_error") {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(msg.error || "WebSocket auth failed"));
-        }
+        finishReject(new Error(msg.error || "WebSocket auth failed"));
         return;
       }
       if (msg.type === "search_result" || msg.type === "search_complete" || msg.type === "search_response") {
@@ -197,16 +232,13 @@ function ensureClientWebSocket() {
     };
 
     ws.onerror = () => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error("WebSocket error"));
-      }
+      finishReject(new Error("WebSocket error"));
     };
 
     ws.onclose = () => {
       state.wsReady = false;
       if (state.ws === ws) state.ws = null;
+      state.wsConnecting = null;
       for (const [id, p] of state.pendingSearches.entries()) {
         clearTimeout(p.timeout);
         p.reject(new Error("WebSocket disconnected"));
@@ -214,6 +246,7 @@ function ensureClientWebSocket() {
       }
     };
   });
+  return state.wsConnecting;
 }
 
 function closeClientWebSocket() {
@@ -226,7 +259,7 @@ function closeClientWebSocket() {
   }
 }
 
-// --- Passkey Account ---
+// --- Passkey Account & Search-Only Session ---
 async function refreshAccountSession() {
   try {
     const resp = await fetch("/v1/auth/me", {
@@ -237,13 +270,36 @@ async function refreshAccountSession() {
     const data = await resp.json();
     if (data.authenticated && data.user) {
       state.user = data.user;
+      state.searchOnlySession = false;
+      state.searchWsToken = "";
+    } else if (data.search_only && Array.isArray(data.search_nodes)) {
+      state.user = null;
+      state.searchOnlySession = true;
+      state.searchWsToken = data.search_ws_token || "";
+      const remote = data.search_nodes.map((n) => ({
+        id: n.id,
+        label: n.label,
+        url: "",
+        authMethod: "passkey",
+        kind: "outbound",
+        online: Boolean(n.online),
+        providers: n.providers || [],
+        ephemeralSearchNode: true,
+      }));
+      state.nodes = [hostedNode(), ...remote];
+      const onlineNode = remote.find((r) => r.online);
+      if (onlineNode) state.activeNodeId = onlineNode.id;
     } else {
       state.user = null;
+      state.searchOnlySession = false;
+      state.searchWsToken = "";
       setAccountToken("");
     }
     updateAccountUI();
     if (state.user) {
       await syncLinkedNodesFromAccount();
+      ensureClientWebSocket().catch(() => {});
+    } else if (state.searchOnlySession) {
       ensureClientWebSocket().catch(() => {});
     }
   } catch {}
@@ -269,10 +325,13 @@ function updateAccountUI() {
       $("account-passkey-cmd-wrap").classList.add("hidden");
     }
   } else {
-    btn.textContent = "Sign in";
+    btn.textContent = state.searchOnlySession ? "Search token" : "Sign in";
     signedOut.classList.remove("hidden");
     signedIn.classList.add("hidden");
   }
+
+  $("personal-url-signed-out")?.classList.toggle("hidden", Boolean(state.user));
+  $("personal-url-signed-in")?.classList.toggle("hidden", !state.user);
 }
 
 async function registerVineyardPasskey(username) {
@@ -335,6 +394,8 @@ async function registerVineyardPasskey(username) {
     state.user = fin.user;
     updateAccountUI();
     await syncLinkedNodesFromAccount();
+    await loadMcpTokens();
+    await loadSearchTokens();
     ensureClientWebSocket().catch(() => {});
     renderNodesList();
   } catch (err) {
@@ -383,8 +444,11 @@ async function loginVineyardPasskey() {
 
     if (fin.token) setAccountToken(fin.token);
     state.user = fin.user;
+    state.searchOnlySession = false;
     updateAccountUI();
     await syncLinkedNodesFromAccount();
+    await loadMcpTokens();
+    await loadSearchTokens();
     ensureClientWebSocket().catch(() => {});
     renderNodesList();
   } catch (err) {
@@ -401,11 +465,75 @@ async function logoutVineyard() {
   setAccountToken("");
   closeClientWebSocket();
   state.user = null;
+  state.searchOnlySession = false;
+  state.searchWsToken = "";
   state.activeNodeId = HOSTED_NODE_ID;
   saveLocalNodes();
   updateAccountUI();
   renderNodesList();
   await refreshActiveNodeStatus();
+}
+
+// --- Dedicated Revocable Search Access Tokens ---
+async function loadSearchTokens() {
+  const listEl = $("search-tokens-list");
+  if (!state.user || !listEl) return;
+  try {
+    const resp = await fetch("/v1/search-tokens", {
+      credentials: "same-origin",
+      headers: accountHeaders(false),
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    renderTokenList(listEl, data.tokens || [], async (tokenId) => {
+      await fetch(`/v1/search-tokens/${encodeURIComponent(tokenId)}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: accountHeaders(false),
+      });
+      await loadSearchTokens();
+    }, (t) => `Search-only · cap ${t.max_daily_queries || 500}/day`);
+  } catch {}
+}
+
+// --- Passkey-Gated MCP Tokens ---
+async function loadMcpTokens() {
+  const listEl = $("mcp-tokens-list");
+  if (!state.user || !listEl) return;
+  try {
+    const resp = await fetch("/v1/mcp/tokens", {
+      credentials: "same-origin",
+      headers: accountHeaders(false),
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    renderTokenList(listEl, data.tokens || [], async (tokenId) => {
+      await fetch(`/v1/mcp/tokens/${encodeURIComponent(tokenId)}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: accountHeaders(false),
+      });
+      await loadMcpTokens();
+    }, () => `MCP Bearer · /mcp`);
+  } catch {}
+}
+
+function renderTokenList(container, tokens, onRevoke, subtitleFn) {
+  container.innerHTML = "";
+  for (const t of tokens) {
+    const row = document.createElement("div");
+    row.className = "token-item";
+    const created = t.created_ms ? new Date(t.created_ms).toLocaleDateString() : "";
+    row.innerHTML = `
+      <div>
+        <strong>${escapeHtml(t.label)}</strong>
+        <small>${escapeHtml(subtitleFn(t))}${created ? ` · created ${escapeHtml(created)}` : ""}</small>
+      </div>
+      <button type="button" class="btn btn-sm btn-secondary" data-revoke="1">Revoke</button>
+    `;
+    row.querySelector('[data-revoke="1"]')?.addEventListener("click", () => onRevoke(t.token_id));
+    container.appendChild(row);
+  }
 }
 
 async function syncLinkedNodesFromAccount() {
@@ -428,7 +556,7 @@ async function syncLinkedNodesFromAccount() {
       synced: true,
     }));
     const localOnly = state.nodes.filter(
-      (n) => !n.builtin && !remote.some((r) => r.id === n.id || r.url === n.url)
+      (n) => !n.builtin && !n.ephemeralSearchNode && !remote.some((r) => r.id === n.id || r.url === n.url)
     );
     state.nodes = [hostedNode(), ...remote, ...localOnly];
     if (state.activeNodeId === HOSTED_NODE_ID) {
@@ -527,13 +655,19 @@ async function refreshActiveNodeStatus() {
   }
 }
 
-// --- Search Execution ---
+// --- Search & Domain Crawl Execution ---
 function enterResultsMode(query) {
   document.body.classList.remove("mode-home");
   document.body.classList.add("mode-results");
   $("search-input").value = query;
   $("header-search-input").value = query;
   document.title = `${query} — Vineyard`;
+  try {
+    const cleanUrl = `/search?q=${encodeURIComponent(query)}`;
+    if (window.location.pathname + window.location.search !== cleanUrl) {
+      window.history.replaceState(null, "", cleanUrl);
+    }
+  } catch {}
 }
 
 function enterHomeMode() {
@@ -544,6 +678,11 @@ function enterHomeMode() {
   $("results-list").innerHTML = "";
   $("status-bar").classList.add("hidden");
   document.title = "Vineyard";
+  try {
+    if (window.location.pathname !== "/" || window.location.search) {
+      window.history.replaceState(null, "", "/");
+    }
+  } catch {}
   $("search-input").focus();
 }
 
@@ -553,13 +692,19 @@ async function executeSearch(query) {
   const resultsList = $("results-list");
   resultsList.innerHTML = "";
   const startedMs = performance.now();
-  showStatus(`Searching via ${node.label}…`);
+  const isDomainCrawl = state.mode !== "dht_only" && looksLikeDomainOrUrl(query);
+
+  showStatus(
+    isDomainCrawl && !node.builtin
+      ? `Crawling ${query} via ${node.label} and indexing pages into the DHT…`
+      : `Searching via ${node.label}…`
+  );
 
   const payload = {
     query,
     options: {
       mode: state.mode,
-      limit: 10,
+      limit: isDomainCrawl ? 12 : 10,
       provider: $("provider-select").value || null,
       publish_discoveries: $("chk-publish").checked,
     },
@@ -575,13 +720,17 @@ async function executeSearch(query) {
         const timeout = setTimeout(() => {
           state.pendingSearches.delete(reqId);
           reject(new Error(`${node.label} did not respond in time`));
-        }, 30000);
+        }, 45000);
         state.pendingSearches.set(reqId, {
           timeout,
           onResult: (result) => {
             streamedCount += 1;
             appendResultItem(result);
-            showStatus(`Found ${streamedCount} verified result${streamedCount === 1 ? "" : "s"}…`);
+            showStatus(
+              isDomainCrawl
+                ? `Crawled & indexed ${streamedCount} page${streamedCount === 1 ? "" : "s"} from ${query}…`
+                : `Found ${streamedCount} verified result${streamedCount === 1 ? "" : "s"}…`
+            );
           },
           resolve,
           reject,
@@ -608,12 +757,19 @@ async function executeSearch(query) {
         node.dhtStats = completion.dht_stats;
       }
       const secs = ((performance.now() - startedMs) / 1000).toFixed(2);
-      const via = finalResponse.used_provider
-        ? `${node.label} + ${finalResponse.used_provider}`
-        : node.label;
-      showStatus(
-        `${streamedCount} verified result${streamedCount === 1 ? "" : "s"} (${secs}s) · via ${via}`
-      );
+      if (finalResponse.used_provider === "direct-crawl") {
+        const pub = finalResponse.published_count ?? streamedCount;
+        showStatus(
+          `Crawled ${streamedCount} verified page${streamedCount === 1 ? "" : "s"} (${secs}s) · ${pub} indexed in DHT via ${node.label}`
+        );
+      } else {
+        const via = finalResponse.used_provider
+          ? `${node.label} + ${finalResponse.used_provider}`
+          : node.label;
+        showStatus(
+          `${streamedCount} verified result${streamedCount === 1 ? "" : "s"} (${secs}s) · via ${via}`
+        );
+      }
       if (streamedCount === 0) {
         resultsList.innerHTML = `<div class="empty-state">No results found for <strong>${escapeHtml(query)}</strong>.</div>`;
       }
@@ -635,20 +791,20 @@ async function executeSearch(query) {
     const text = await resp.text();
     const lines = text.split("\n").filter((l) => l.trim().length > 0);
     let count = 0;
-    let finalResponse = null;
     for (const line of lines) {
       const ev = JSON.parse(line);
       if (ev.event === "result") {
         count += 1;
         appendResultItem(ev.result);
-      } else if (ev.event === "complete") {
-        finalResponse = ev.response;
       }
     }
     const secs = ((performance.now() - startedMs) / 1000).toFixed(2);
     showStatus(`${count} verified result${count === 1 ? "" : "s"} (${secs}s) · via ${node.label}`);
     if (count === 0) {
-      resultsList.innerHTML = `<div class="empty-state">No results found for <strong>${escapeHtml(query)}</strong> on ${escapeHtml(node.label)}. Connect your private <code>vineyardd</code> node in settings to search the wider web.</div>`;
+      const crawlHint = isDomainCrawl
+        ? ` Connect your private <code>vineyardd</code> node in settings to crawl <strong>${escapeHtml(query)}</strong> live and add its pages to the DHT.`
+        : ` Connect your private <code>vineyardd</code> node in settings to search the wider web.`;
+      resultsList.innerHTML = `<div class="empty-state">No results found for <strong>${escapeHtml(query)}</strong> on ${escapeHtml(node.label)}.${crawlHint}</div>`;
     }
   } catch (err) {
     showStatus(`Search failed: ${err.message}`, true);
@@ -673,9 +829,14 @@ function appendResultItem(r) {
   const site = parseDisplayUrl(href);
   const pct = (v) => `${Math.round((v || 0) * 100)}%`;
 
+  const hasFavicon = typeof r.favicon_data_uri === "string" && r.favicon_data_uri.startsWith("data:image/");
+  const iconHtml = hasFavicon
+    ? `<img class="site-favicon" src="${escapeHtml(r.favicon_data_uri)}" width="20" height="20" alt="" /><span class="site-monogram hidden">${escapeHtml(site.letter)}</span>`
+    : `<span class="site-monogram">${escapeHtml(site.letter)}</span>`;
+
   el.innerHTML = `
     <div class="result-site">
-      <span class="site-monogram">${escapeHtml(site.letter)}</span>
+      ${iconHtml}
       <span class="site-domain">${escapeHtml(site.host)}</span>
       ${site.path ? `<span class="site-path">${escapeHtml(site.path)}</span>` : ""}
     </div>
@@ -683,6 +844,7 @@ function appendResultItem(r) {
     <p class="result-excerpt">${escapeHtml(r.excerpt || "")}</p>
     <div class="result-footer">
       ${r.verified_live ? `<span class="verified-mark">✓ Verified</span>` : ""}
+      ${r.published_to_dht ? `<span class="verified-mark">· Indexed in DHT</span>` : ""}
       ${r.body_text ? `<details class="inline-details"><summary>Page text</summary><div class="body-preview-text">${escapeHtml(r.body_text)}</div></details>` : ""}
       <details class="inline-details">
         <summary>Trust details</summary>
@@ -698,15 +860,51 @@ function appendResultItem(r) {
       </details>
     </div>
   `;
+
+  // Graceful fallback to monogram if a cached favicon fails to decode (zero inline handlers for strict CSP)
+  const img = el.querySelector("img.site-favicon");
+  if (img) {
+    img.addEventListener("error", () => {
+      img.classList.add("hidden");
+      img.nextElementSibling?.classList.remove("hidden");
+    });
+  }
+
   $("results-list").appendChild(el);
 }
 
-// --- Modal ---
+// --- Install Browser Modal (Chrome / Safari) ---
+function selectBrowserTab(browser) {
+  document.querySelectorAll(".browser-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.browser === browser);
+  });
+  $("steps-chrome").classList.toggle("hidden", browser !== "chrome");
+  $("steps-safari").classList.toggle("hidden", browser !== "safari");
+  $("install-modal-title").textContent =
+    browser === "safari" ? "Add Vineyard to Safari" : "Add Vineyard to Chrome";
+}
+
+function openInstallModal(browser = "chrome") {
+  $("public-search-url").textContent = `${window.location.origin}/search?q=%s`;
+  updateAccountUI();
+  selectBrowserTab(browser);
+  $("install-modal").classList.remove("hidden");
+  if (state.user) loadSearchTokens();
+}
+
+function closeInstallModal() {
+  $("install-modal").classList.add("hidden");
+}
+
+// --- Settings & Nodes Modal ---
 function openModal() {
   updateAccountUI();
   renderNodesList();
   $("node-modal").classList.remove("hidden");
-  if (state.user) syncLinkedNodesFromAccount();
+  if (state.user) {
+    syncLinkedNodesFromAccount();
+    loadMcpTokens();
+  }
 }
 
 function closeModal() {
@@ -740,7 +938,7 @@ function renderNodesList() {
       <div class="node-item-actions">
         ${!isActive ? `<button type="button" class="btn btn-sm btn-secondary" data-act="use">Use</button>` : ""}
         ${!node.builtin && node.kind !== "outbound" && node.authMethod === "passkey" ? `<button type="button" class="btn btn-sm btn-primary" data-act="unlock">Unlock</button>` : ""}
-        ${!node.builtin ? `<button type="button" class="btn btn-sm btn-secondary" data-act="remove">Unlink</button>` : ""}
+        ${!node.builtin && !node.ephemeralSearchNode ? `<button type="button" class="btn btn-sm btn-secondary" data-act="remove">Unlink</button>` : ""}
       </div>
     `;
     el.querySelector('[data-act="use"]')?.addEventListener("click", async () => {
@@ -794,6 +992,14 @@ function escapeAttr(s) {
   return escapeHtml(clean);
 }
 
+async function copyTextWithFeedback(text, btn, idleLabel = "Copy") {
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "Copied ✓";
+    setTimeout(() => (btn.textContent = idleLabel), 1600);
+  } catch {}
+}
+
 // --- Boot ---
 async function init() {
   loadLocalNodes();
@@ -815,9 +1021,98 @@ async function init() {
     enterHomeMode();
   });
 
-  document.querySelectorAll(".seg").forEach((btn) => {
+  // Header Chrome & Safari install buttons
+  $("btn-install-chrome").addEventListener("click", () => openInstallModal("chrome"));
+  $("btn-install-safari").addEventListener("click", () => openInstallModal("safari"));
+  $("btn-close-install").addEventListener("click", closeInstallModal);
+  $("install-modal").addEventListener("click", (e) => {
+    if (e.target === $("install-modal")) closeInstallModal();
+  });
+  document.querySelectorAll(".browser-tab").forEach((tab) => {
+    tab.addEventListener("click", () => selectBrowserTab(tab.dataset.browser));
+  });
+  $("btn-copy-public-url").addEventListener("click", () => {
+    copyTextWithFeedback(`${window.location.origin}/search?q=%s`, $("btn-copy-public-url"));
+  });
+  $("btn-copy-chrome-settings").addEventListener("click", () => {
+    copyTextWithFeedback("chrome://settings/searchEngines", $("btn-copy-chrome-settings"));
+  });
+  $("btn-copy-personal-url").addEventListener("click", () => {
+    if (state.lastPersonalSearchUrl) {
+      copyTextWithFeedback(state.lastPersonalSearchUrl, $("btn-copy-personal-url"), "Copy URL");
+    }
+  });
+  $("btn-install-signin").addEventListener("click", async () => {
+    await loginVineyardPasskey();
+    if (state.user) await loadSearchTokens();
+  });
+
+  $("mint-search-token-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const label = $("search-token-label").value.trim();
+    if (!label) return;
+    const resp = await fetch("/v1/search-tokens", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: accountHeaders(true),
+      body: JSON.stringify({ label }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) {
+      showStatus(d.error || "Failed to generate search URL", true);
+      return;
+    }
+    state.lastPersonalSearchUrl = d.search_url;
+    $("new-search-url-pre").textContent = d.search_url;
+    $("new-search-url-wrap").classList.remove("hidden");
+    $("search-token-label").value = "";
+    await loadSearchTokens();
+  });
+
+  // Passkey-gated MCP Token minting
+  $("mint-mcp-token-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const label = $("mcp-token-label").value.trim();
+    if (!label) return;
+    const resp = await fetch("/v1/mcp/tokens", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: accountHeaders(true),
+      body: JSON.stringify({ label }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) {
+      showStatus(d.error || "Failed to mint MCP token", true);
+      return;
+    }
+    const cfg = JSON.stringify(
+      {
+        mcpServers: {
+          vineyard: {
+            url: d.mcp_url || `${window.location.origin}/mcp`,
+            headers: { Authorization: `Bearer ${d.token}` },
+          },
+        },
+      },
+      null,
+      2
+    );
+    state.lastMcpConfigJson = cfg;
+    $("new-mcp-cfg-pre").textContent = cfg;
+    $("new-mcp-token-wrap").classList.remove("hidden");
+    $("mcp-token-label").value = "";
+    await loadMcpTokens();
+  });
+
+  $("btn-copy-mcp-cfg").addEventListener("click", () => {
+    if (state.lastMcpConfigJson) {
+      copyTextWithFeedback(state.lastMcpConfigJson, $("btn-copy-mcp-cfg"), "Copy JSON");
+    }
+  });
+
+  document.querySelectorAll('#node-modal .seg').forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".seg").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll('#node-modal .seg').forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.mode = btn.dataset.mode;
     });
@@ -840,11 +1135,29 @@ async function init() {
     if (handle) await registerVineyardPasskey(handle);
   });
 
-  $("btn-copy-cmd").addEventListener("click", async () => {
-    if (!state.lastPasskeyCommand) return;
-    await navigator.clipboard.writeText(state.lastPasskeyCommand);
-    $("btn-copy-cmd").textContent = "Copied ✓";
-    setTimeout(() => ($("btn-copy-cmd").textContent = "Copy"), 1600);
+  $("btn-copy-cmd").addEventListener("click", () => {
+    if (state.lastPasskeyCommand) {
+      copyTextWithFeedback(state.lastPasskeyCommand, $("btn-copy-cmd"));
+    }
+  });
+
+  $("btn-copy-install-sh")?.addEventListener("click", () => {
+    copyTextWithFeedback(
+      `curl -fsSL ${window.location.origin}/install.sh | sh`,
+      $("btn-copy-install-sh")
+    );
+  });
+  $("btn-copy-install-sh-out")?.addEventListener("click", () => {
+    copyTextWithFeedback(
+      `curl -fsSL ${window.location.origin}/install.sh | sh`,
+      $("btn-copy-install-sh-out")
+    );
+  });
+  $("btn-copy-install-ps1")?.addEventListener("click", () => {
+    copyTextWithFeedback(
+      `irm ${window.location.origin}/install.ps1 | iex`,
+      $("btn-copy-install-ps1")
+    );
   });
 
   $("new-node-auth").addEventListener("change", () => {
@@ -901,6 +1214,13 @@ async function init() {
 
   await refreshAccountSession();
   await refreshActiveNodeStatus();
+
+  // Auto-run search when navigated via `/search?q=...` (or redirected from `/auth/<token>/search?q=...`)
+  const params = new URLSearchParams(window.location.search);
+  const initialQuery = (params.get("q") || "").trim();
+  if (initialQuery) {
+    await executeSearch(initialQuery);
+  }
 }
 
 init();

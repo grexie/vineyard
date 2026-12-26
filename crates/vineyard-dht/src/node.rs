@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use vineyard_core::record::now_unix_secs;
 use vineyard_core::{
     AttestationRecord, AttestationStatus, DeletionTombstone, DiscoverySource, DocumentRecord,
-    EmbeddingVector, IndexNamespace, NodeIdentity, PostingEntry, Result,
+    EmbeddingVector, FaviconRecord, IndexNamespace, NodeIdentity, PostingEntry, Result,
 };
 
 /// Configuration for a participating Vineyard Kademlia DHT node.
@@ -51,6 +51,18 @@ pub struct DhtStats {
     pub stored_semantic_keys: u32,
     pub stored_attestations: u32,
     pub stored_tombstones: u32,
+    #[serde(default)]
+    pub stored_favicons: u32,
+    #[serde(default)]
+    pub index_bytes_used: u64,
+    #[serde(default)]
+    pub index_byte_cap: u64,
+    #[serde(default)]
+    pub disk_total_bytes: u64,
+    #[serde(default)]
+    pub max_disk_percent: f64,
+    #[serde(default)]
+    pub lru_evictions: u64,
 }
 
 /// Unverified candidate discovered from the Vineyard DHT before local Solid verification.
@@ -162,11 +174,12 @@ impl DhtNode {
     /// Publish a signed `DocumentRecord` locally and replicate it to the closest Kademlia peers
     /// for its document key, keyword keys, and semantic centroid keys.
     pub async fn publish_document(&self, record: DocumentRecord) -> Result<usize> {
-        // Store locally first (validates signature, PoW, expiry, tombstone, rate limit)
-        self.store
-            .write()
-            .expect("store lock")
-            .put_document(record.clone())?;
+        // Store locally first (validates signature, PoW, expiry, tombstone, rate limit, LRU cap)
+        {
+            let mut store = self.store.write().expect("store lock");
+            store.put_document(record.clone())?;
+            store.persist_to_disk();
+        }
 
         // Collect unique target peers closest to the document, keyword, and semantic keys
         let mut target_keys = vec![DhtKey::document(&record.url)];
@@ -236,6 +249,65 @@ impl DhtNode {
             }
         }
         Ok(replicated)
+    }
+
+    /// Publish a signed domain favicon record locally and replicate it across the DHT.
+    pub async fn publish_favicon(&self, favicon: FaviconRecord) -> Result<usize> {
+        {
+            let mut store = self.store.write().expect("store lock");
+            store.put_favicon(favicon.clone())?;
+            store.persist_to_disk();
+        }
+        let key = DhtKey::favicon(&favicon.domain);
+        let peers = self
+            .routing
+            .read()
+            .expect("rt lock")
+            .closest_peers(&key, self.cfg.replication_factor);
+        let me = self.self_peer_info();
+        let mut replicated = 0usize;
+        for peer in peers {
+            if let Ok(DhtRpcResponse::Ack { .. }) = self
+                .transport
+                .send_rpc(
+                    &peer.endpoint,
+                    DhtRpcRequest::PutFavicon {
+                        sender: me.clone(),
+                        favicon: favicon.clone(),
+                    },
+                )
+                .await
+            {
+                replicated += 1;
+            }
+        }
+        Ok(replicated)
+    }
+
+    /// Look up a domain's cached favicon from the local DHT shard or closest Kademlia peers.
+    pub async fn get_favicon(&self, domain: &str) -> Option<FaviconRecord> {
+        let now = now_unix_secs();
+        let key = DhtKey::favicon(domain);
+        if let Some(f) = self.store.read().expect("store lock").get_favicon(&key) {
+            return Some(f);
+        }
+        let peers = self
+            .routing
+            .read()
+            .expect("rt lock")
+            .closest_peers(&key, self.cfg.lookup_alpha);
+        for peer in peers {
+            if let Ok(DhtRpcResponse::Favicon { record: Some(fav) }) = self
+                .transport
+                .send_rpc(&peer.endpoint, DhtRpcRequest::GetFavicon { key })
+                .await
+            {
+                if fav.verify(now).is_ok() {
+                    return Some(fav);
+                }
+            }
+        }
+        None
     }
 
     /// Publish a signed deletion tombstone locally and propagate to peers.
@@ -345,6 +417,12 @@ impl DhtNode {
             stored_semantic_keys: counts.semantic_keys as u32,
             stored_attestations: counts.attestation_keys as u32,
             stored_tombstones: counts.tombstones as u32,
+            stored_favicons: counts.favicons as u32,
+            index_bytes_used: counts.index_bytes_used,
+            index_byte_cap: counts.index_byte_cap,
+            disk_total_bytes: counts.disk_total_bytes,
+            max_disk_percent: counts.max_disk_percent,
+            lru_evictions: counts.lru_evictions,
         }
     }
 

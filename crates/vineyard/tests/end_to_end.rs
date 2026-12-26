@@ -475,3 +475,182 @@ fn passkey_webauthn_es256_p256_browser_assertion_authenticates_vineyardd() {
 
     assert!(auth.authorize_bearer(Some(&format!("Bearer {}", session.token))));
 }
+
+#[tokio::test]
+async fn typing_domain_crawls_same_domain_pages_caches_favicon_and_indexes_in_dht() {
+    let cluster = Arc::new(InMemoryCluster::new());
+    let web = Arc::new(InMemoryPageFetcher::new());
+
+    web.insert_html(
+        "https://fortitude.grexie.com/",
+        r#"<html lang="en">
+            <head>
+              <title>Fortitude — Autonomous Resilience</title>
+              <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+            </head>
+            <body>
+              <h1>Fortitude Platform</h1>
+              <p>Zero-trust autonomous resilience and observability for distributed edge clusters.</p>
+              <a href="/docs/architecture">Architecture</a>
+              <a href="https://external.example.org/ignore">External Link</a>
+            </body>
+          </html>"#,
+    );
+    web.insert_html(
+        "https://fortitude.grexie.com/docs/architecture",
+        r#"<html lang="en">
+            <head><title>Fortitude Architecture Guide</title></head>
+            <body>
+              <p>Fortitude uses deterministic canary verification and cryptographic attestations.</p>
+            </body>
+          </html>"#,
+    );
+    web.insert_raw(vineyard::RawFetchedPage {
+        url: "https://fortitude.grexie.com/icon.svg".into(),
+        final_url: "https://fortitude.grexie.com/icon.svg".into(),
+        http_status: 200,
+        content_type: "image/svg+xml".into(),
+        robots_header: String::new(),
+        cache_control: "public, max-age=86400".into(),
+        body: b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6'/></svg>".to_vec(),
+    });
+
+    let id_a = NodeIdentity::generate();
+    let mut cfg_a = VineyardConfig::default();
+    cfg_a.publish_pow_bits = 0;
+    cfg_a.dht.store.min_pow_bits = 0;
+    cfg_a.dht.advertise_endpoint = "mem://crawl-a".into();
+    let node_a = VineyardNode::with_fetcher_and_transport(
+        id_a,
+        cfg_a,
+        cluster.clone(),
+        web.clone(),
+        ProviderRegistry::new(),
+    )
+    .unwrap();
+    cluster.register("mem://crawl-a", node_a.dht().clone());
+
+    // 1. Typing just the bare domain crawls it, caches its favicon in DHT, and indexes all same-domain pages
+    let resp = node_a
+        .search("fortitude.grexie.com", SearchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.used_provider.as_deref(), Some("direct-crawl"));
+    assert_eq!(resp.results.len(), 2, "should crawl root + same-domain /docs/architecture");
+    assert_eq!(resp.published_count, 2);
+    for r in &resp.results {
+        assert!(
+            r.favicon_data_uri
+                .as_deref()
+                .map(|s| s.starts_with("data:image/svg+xml;base64,"))
+                .unwrap_or(false),
+            "expected DHT-cached SVG favicon data URI on crawled result"
+        );
+    }
+
+    // 2. Subsequent keyword search from DHT-only mode discovers the newly crawled architecture page + DHT favicon!
+    let dht_resp = node_a
+        .search(
+            "fortitude canary attestations",
+            SearchOptions {
+                mode: SearchMode::DhtOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        dht_resp
+            .results
+            .iter()
+            .any(|r| r.url.contains("/docs/architecture")),
+        "crawled page must be discoverable via DHT keyword search"
+    );
+    assert!(
+        node_a
+            .dht()
+            .get_favicon("fortitude.grexie.com")
+            .await
+            .is_some(),
+        "favicon record must be cached in Vineyard DHT"
+    );
+}
+
+#[tokio::test]
+async fn autonomous_crawler_obeys_robots_txt_429_backoff_and_indexes_allowed_pages() {
+    let cluster = Arc::new(InMemoryCluster::new());
+    let web = Arc::new(InMemoryPageFetcher::new());
+
+    web.insert_raw(vineyard::RawFetchedPage {
+        url: "https://polite.example/robots.txt".into(),
+        final_url: "https://polite.example/robots.txt".into(),
+        http_status: 200,
+        content_type: "text/plain".into(),
+        robots_header: String::new(),
+        cache_control: String::new(),
+        body: b"User-agent: *\nDisallow: /private/\nCrawl-delay: 1\n".to_vec(),
+    });
+    web.insert_html(
+        "https://polite.example/private/secret",
+        "<html><head><title>Secret</title></head><body>Do not crawl</body></html>",
+    );
+    web.insert_html(
+        "https://polite.example/public/guide",
+        "<html><head><title>Polite Crawler Guide</title></head><body>Open distributed indexing guide.</body></html>",
+    );
+    web.insert_raw(vineyard::RawFetchedPage {
+        url: "https://busy.example/news".into(),
+        final_url: "https://busy.example/news".into(),
+        http_status: 429,
+        content_type: "text/plain".into(),
+        robots_header: String::new(),
+        cache_control: String::new(),
+        body: b"Too Many Requests".to_vec(),
+    });
+
+    let id = NodeIdentity::generate();
+    let mut cfg = VineyardConfig::default();
+    cfg.publish_pow_bits = 0;
+    cfg.dht.store.min_pow_bits = 0;
+    cfg.crawler.enabled = true;
+    cfg.crawler.default_politeness_delay_secs = 0;
+    let node = VineyardNode::with_fetcher_and_transport(
+        id,
+        cfg,
+        cluster.clone(),
+        web.clone(),
+        ProviderRegistry::new(),
+    )
+    .unwrap();
+
+    node.crawler()
+        .enqueue_url("https://polite.example/private/secret", vineyard::RevisitPolicy::General);
+    node.crawler()
+        .enqueue_url("https://polite.example/public/guide", vineyard::RevisitPolicy::Documentation);
+    node.crawler()
+        .enqueue_url("https://busy.example/news", vineyard::RevisitPolicy::BreakingNews);
+
+    let t1 = node.crawler().crawl_next_one(&node).await;
+    assert_eq!(
+        t1,
+        vineyard::CrawlTickOutcome::RobotsDisallowed("https://polite.example/private/secret".into())
+    );
+
+    let t2 = node.crawler().crawl_next_one(&node).await;
+    assert_eq!(
+        t2,
+        vineyard::CrawlTickOutcome::Published("https://polite.example/public/guide".into())
+    );
+
+    let t3 = node.crawler().crawl_next_one(&node).await;
+    assert!(matches!(
+        t3,
+        vineyard::CrawlTickOutcome::BackoffTriggered { ref domain, retry_after_secs: 30 }
+        if domain == "busy.example"
+    ));
+
+    let st = node.crawler_stats();
+    assert_eq!(st.robots_blocked, 1);
+    assert_eq!(st.pages_published, 1);
+    assert_eq!(st.backoff_events, 1);
+}

@@ -1,6 +1,7 @@
 /target
 /crates/vineyard-extractor-wasm/target
 /apps/vineyard-web/target
+/dist/releases
 **/*.rs.bk
 *.swp
 .DS_Store

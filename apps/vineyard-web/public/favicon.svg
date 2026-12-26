@@ -1,10 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#18181b"/>
-  <path d="M32 13c4 0 8 3 9 7-4 1-8-1-9-7Z" fill="#34d399"/>
-  <circle cx="25" cy="28" r="6" fill="#8b5cf6"/>
-  <circle cx="39" cy="28" r="6" fill="#a78bfa"/>
-  <circle cx="32" cy="36" r="6" fill="#7c3aed"/>
-  <circle cx="26" cy="44" r="5.5" fill="#6d28d9"/>
-  <circle cx="38" cy="44" r="5.5" fill="#8b5cf6"/>
-  <circle cx="32" cy="51" r="4.5" fill="#c4b5fd"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .vine { stroke: #6d28d9; }
+    @media (prefers-color-scheme: dark) {
+      .vine { stroke: #a78bfa; }
+    }
+  </style>
+  <!-- Curved vine stem -->
+  <path class="vine" d="M16 10.2 C16 7.3 17.4 4.8 20.2 3.5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Minimalist vine leaf -->
+  <path class="vine" d="M15.7 7.8 C12.4 7.8 10.2 6.1 10 3.7 C12.7 3.7 14.9 5.1 15.7 7.8 Z" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Bunch of grapes (3-2-1 geometric cluster) -->
+  <circle class="vine" cx="9.4" cy="13.5" r="3.3" stroke-width="1.9"/>
+  <circle class="vine" cx="16" cy="13.5" r="3.3" stroke-width="1.9"/>
+  <circle class="vine" cx="22.6" cy="13.5" r="3.3" stroke-width="1.9"/>
+  <circle class="vine" cx="12.7" cy="19.2" r="3.3" stroke-width="1.9"/>
+  <circle class="vine" cx="19.3" cy="19.2" r="3.3" stroke-width="1.9"/>
+  <circle class="vine" cx="16" cy="24.9" r="3.3" stroke-width="1.9"/>
 </svg>

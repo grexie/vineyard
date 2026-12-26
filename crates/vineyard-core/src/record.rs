@@ -37,6 +37,8 @@ pub enum IndexNamespace {
     Temporal,
     /// Signed shard manifests (`man:v1:<epoch>`).
     Manifest,
+    /// Domain favicon data URIs (`fav:v1:<domain>`).
+    Favicon,
 }
 
 impl IndexNamespace {
@@ -49,6 +51,7 @@ impl IndexNamespace {
             Self::Attestation => "att:v1:",
             Self::Temporal => "tmp:v1:",
             Self::Manifest => "man:v1:",
+            Self::Favicon => "fav:v1:",
         }
     }
 }
@@ -387,6 +390,68 @@ impl DeletionTombstone {
     }
 }
 
+/// Maximum encoded size for a DHT-cached favicon data URI (24 KiB base64 ≈ 18 KiB raw icon).
+pub const MAX_FAVICON_DATA_URI_BYTES: usize = 24 * 1024;
+
+/// Signed, versioned domain favicon cached in the Vineyard DHT (`fav:v1:<domain>`).
+///
+/// Serving favicons from the DHT as `data:` URIs prevents browsers from leaking search
+/// result lists or user IPs to third-party origins when rendering results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaviconRecord {
+    pub version: u32,
+    pub domain: String,
+    pub content_type: String,
+    pub data_uri: String,
+    pub content_hash: String,
+    pub fetched_at: u64,
+    pub expires_at: u64,
+    pub publisher: String,
+    pub signature: String,
+}
+
+impl FaviconRecord {
+    pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        serde_json::json!({
+            "kind": "vineyard.favicon.v1",
+            "version": self.version,
+            "domain": self.domain,
+            "content_type": self.content_type,
+            "content_hash": self.content_hash,
+            "fetched_at": self.fetched_at,
+            "expires_at": self.expires_at,
+            "publisher": self.publisher,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    pub fn sign(&mut self, identity: &NodeIdentity) {
+        self.version = VINEYARD_RECORD_VERSION;
+        self.publisher = identity.publisher_id();
+        let payload = self.canonical_signing_bytes();
+        self.signature = identity.sign_hex(&payload);
+    }
+
+    pub fn verify(&self, now_unix: u64) -> Result<()> {
+        if self.version != VINEYARD_RECORD_VERSION || self.domain.is_empty() {
+            return Err(VineyardError::InvalidRecord("invalid favicon record".into()));
+        }
+        if self.expires_at <= now_unix {
+            return Err(VineyardError::InvalidRecord("favicon record expired".into()));
+        }
+        if !self.data_uri.starts_with("data:image/")
+            || self.data_uri.len() > MAX_FAVICON_DATA_URI_BYTES
+        {
+            return Err(VineyardError::InvalidRecord(
+                "favicon must be a data:image/* URI <= 24 KiB".into(),
+            ));
+        }
+        let payload = self.canonical_signing_bytes();
+        verify_publisher_signature(&self.publisher, &payload, &self.signature)
+    }
+}
+
 /// Structured extraction result produced inside the Solid `wasip2` extractor sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedDocument {
@@ -403,6 +468,11 @@ pub struct ExtractedDocument {
     /// True if the page declares `noindex`, `noai`, or private caching headers.
     pub noindex: bool,
     pub canonical_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    /// Extracted `<a href="...">` hyperlinks discovered safely inside the Solid sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     pub fetched_at: u64,
     pub raw_bytes: usize,
 }
@@ -417,6 +487,8 @@ pub struct VerifiedResult {
     pub body_text: String,
     pub content_hash: String,
     pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_data_uri: Option<String>,
     pub discovered_via: DiscoverySource,
     pub provider_name: Option<String>,
     pub verified_live: bool,

@@ -1,11 +1,21 @@
 use crate::key::DhtKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use vineyard_core::record::now_unix_secs;
 use vineyard_core::{
     normalize_domain, normalize_url, AttestationRecord, AttestationStatus, DeletionTombstone,
-    DocumentRecord, DomainRecord, IndexNamespace, PostingEntry, Result, VineyardError,
+    DocumentRecord, DomainRecord, FaviconRecord, IndexNamespace, PostingEntry, Result,
+    VineyardError,
 };
+
+fn default_max_disk_percent() -> f64 {
+    10.0
+}
+
+/// Default fallback in-memory index cap when no `data_dir` is configured (512 MiB).
+const DEFAULT_IN_MEMORY_CAP_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Storage participation role allowing lightweight clients to contribute discovery and
 /// verification without hosting substantial DHT index shards.
@@ -43,6 +53,15 @@ pub struct DhtStoreConfig {
     pub max_publishes_per_minute_per_publisher: usize,
     /// Semantic codebook version string used to derive `IndexNamespace::Semantic` keys.
     pub semantic_codebook_version: String,
+    /// Optional on-disk directory where the local DHT shard index persists (e.g. external SSD).
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+    /// Maximum percentage of the hosting disk's total capacity this local index may consume (default: 10%).
+    #[serde(default = "default_max_disk_percent")]
+    pub max_disk_percent: f64,
+    /// Optional explicit byte ceiling overriding the `max_disk_percent` volume calculation.
+    #[serde(default)]
+    pub max_index_bytes: Option<u64>,
 }
 
 impl Default for DhtStoreConfig {
@@ -53,9 +72,12 @@ impl Default for DhtStoreConfig {
             max_postings_per_key: 128,
             max_postings_per_domain_per_key: 3,
             max_postings_per_publisher_per_key: 8,
-            max_documents: 50_000,
+            max_documents: 500_000,
             max_publishes_per_minute_per_publisher: 60,
             semantic_codebook_version: "sem-codebook-v1".to_string(),
+            data_dir: None,
+            max_disk_percent: default_max_disk_percent(),
+            max_index_bytes: None,
         }
     }
 }
@@ -72,6 +94,9 @@ impl DhtStoreConfig {
             max_documents: 10_000,
             max_publishes_per_minute_per_publisher: 20,
             semantic_codebook_version: "sem-codebook-v1".to_string(),
+            data_dir: None,
+            max_disk_percent: 5.0,
+            max_index_bytes: Some(32 * 1024 * 1024),
         }
     }
 
@@ -80,12 +105,13 @@ impl DhtStoreConfig {
             storage_role: StorageRole::Light,
             max_documents: 0,
             max_postings_per_key: 0,
+            max_index_bytes: Some(0),
             ..Self::default()
         }
     }
 }
 
-/// Snapshot of stored records across all 6 Vineyard DHT namespaces.
+/// Snapshot of stored records across all Vineyard DHT namespaces + LRU disk budget telemetry.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct StoreCounts {
     pub documents: usize,
@@ -95,10 +121,24 @@ pub struct StoreCounts {
     pub attestation_keys: usize,
     pub temporal_keys: usize,
     pub tombstones: usize,
+    pub favicons: usize,
+    pub index_bytes_used: u64,
+    pub index_byte_cap: u64,
+    pub disk_total_bytes: u64,
+    pub max_disk_percent: f64,
+    pub lru_evictions: u64,
 }
 
-/// In-memory shard store for the 6 Vineyard DHT namespaces:
-/// Keyword, Semantic, Document, Domain, Attestation, Temporal (+ Deletion Tombstones).
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedIndexSnapshot {
+    version: u32,
+    documents: Vec<DocumentRecord>,
+    favicons: Vec<FaviconRecord>,
+    tombstones: Vec<DeletionTombstone>,
+}
+
+/// LRU-bounded, disk-budget-aware shard store for the Vineyard DHT namespaces:
+/// Keyword, Semantic, Document, Domain, Attestation, Temporal, Favicon (+ Deletion Tombstones).
 #[derive(Debug)]
 pub struct DhtStore {
     cfg: DhtStoreConfig,
@@ -107,10 +147,21 @@ pub struct DhtStore {
     semantic_postings: HashMap<DhtKey, Vec<PostingEntry>>,
     temporal_postings: HashMap<DhtKey, Vec<PostingEntry>>,
     domains: HashMap<DhtKey, DomainEntry>,
+    favicons: HashMap<DhtKey, FaviconRecord>,
     attestations: HashMap<DhtKey, Vec<AttestationRecord>>,
     tombstones: HashMap<String, DeletionTombstone>,
     /// Anti-Sybil per-publisher sliding rate limiter: publisher -> recent unix timestamps
     publish_windows: HashMap<String, Vec<u64>>,
+    /// Lock-free monotonic LRU clock & per-record access stamps / byte accounting
+    lru_clock: AtomicU64,
+    doc_lru: HashMap<DhtKey, AtomicU64>,
+    doc_bytes: HashMap<DhtKey, u64>,
+    favicon_lru: HashMap<DhtKey, AtomicU64>,
+    favicon_bytes: HashMap<DhtKey, u64>,
+    estimated_index_bytes: u64,
+    index_byte_cap: u64,
+    disk_total_bytes: u64,
+    lru_evictions: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -123,17 +174,100 @@ struct DomainEntry {
 
 impl DhtStore {
     pub fn new(cfg: DhtStoreConfig) -> Self {
-        Self {
+        let mut disk_total_bytes = 0u64;
+        let mut computed_cap = DEFAULT_IN_MEMORY_CAP_BYTES;
+
+        if let Some(ref dir) = cfg.data_dir {
+            let _ = std::fs::create_dir_all(dir);
+            if let Some((total, cap)) = detect_volume_disk_budget(dir, cfg.max_disk_percent) {
+                disk_total_bytes = total;
+                computed_cap = cap;
+            }
+        }
+        let index_byte_cap = cfg.max_index_bytes.unwrap_or(computed_cap);
+
+        let mut store = Self {
             cfg,
             documents: HashMap::new(),
             keyword_postings: HashMap::new(),
             semantic_postings: HashMap::new(),
             temporal_postings: HashMap::new(),
             domains: HashMap::new(),
+            favicons: HashMap::new(),
             attestations: HashMap::new(),
             tombstones: HashMap::new(),
             publish_windows: HashMap::new(),
+            lru_clock: AtomicU64::new(1),
+            doc_lru: HashMap::new(),
+            doc_bytes: HashMap::new(),
+            favicon_lru: HashMap::new(),
+            favicon_bytes: HashMap::new(),
+            estimated_index_bytes: 0,
+            index_byte_cap,
+            disk_total_bytes,
+            lru_evictions: 0,
+        };
+        store.load_from_disk();
+        store
+    }
+
+    fn next_lru_tick(&self) -> u64 {
+        self.lru_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Persist a compact atomic snapshot of this shard's DHT documents, favicons, and tombstones
+    /// to `<data_dir>/dht-index.json` when `data_dir` is configured.
+    pub fn persist_to_disk(&self) {
+        let Some(ref dir) = self.cfg.data_dir else {
+            return;
+        };
+        if self.cfg.storage_role == StorageRole::Light {
+            return;
         }
+        let _ = std::fs::create_dir_all(dir);
+        let snap = PersistedIndexSnapshot {
+            version: 1,
+            documents: self.documents.values().cloned().collect(),
+            favicons: self.favicons.values().cloned().collect(),
+            tombstones: self.tombstones.values().cloned().collect(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&snap) else {
+            return;
+        };
+        // Enforce byte ceiling on serialized snapshot as well
+        if self.index_byte_cap > 0 && bytes.len() as u64 > self.index_byte_cap {
+            return;
+        }
+        let tmp = dir.join("dht-index.json.tmp");
+        let target = dir.join("dht-index.json");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+        }
+    }
+
+    fn load_from_disk(&mut self) {
+        let Some(ref dir) = self.cfg.data_dir else {
+            return;
+        };
+        let target = dir.join("dht-index.json");
+        let Ok(bytes) = std::fs::read(&target) else {
+            return;
+        };
+        let Ok(snap) = serde_json::from_slice::<PersistedIndexSnapshot>(&bytes) else {
+            return;
+        };
+        for tomb in snap.tombstones {
+            let _ = self.put_tombstone(tomb);
+        }
+        for fav in snap.favicons {
+            let _ = self.put_favicon(fav);
+        }
+        for doc in snap.documents {
+            // Reset per-minute publisher rate window during cold reload from own disk
+            self.publish_windows.clear();
+            let _ = self.put_document(doc);
+        }
+        self.publish_windows.clear();
     }
 
     pub fn config(&self) -> &DhtStoreConfig {
@@ -171,21 +305,14 @@ impl DhtStore {
 
         let domain = normalize_domain(&canonical_url)?;
         let doc_key = DhtKey::document(&canonical_url);
+        let incoming_bytes = estimate_doc_bytes(&record);
+        let existing_bytes = self.doc_bytes.get(&doc_key).copied().unwrap_or(0);
 
-        // Enforce global shard memory cap by evicting oldest expired or oldest record if full
-        if !self.documents.contains_key(&doc_key) && self.documents.len() >= self.cfg.max_documents
-        {
-            self.prune_expired(now);
-            if self.documents.len() >= self.cfg.max_documents {
-                if let Some(oldest_key) = self
-                    .documents
-                    .iter()
-                    .min_by_key(|(_, d)| d.indexed_at)
-                    .map(|(k, _)| *k)
-                {
-                    self.documents.remove(&oldest_key);
-                }
-            }
+        // Enforce both `max_documents` and the 10%-of-disk LRU byte ceiling
+        if !self.documents.contains_key(&doc_key) {
+            self.enforce_lru_budget(now, incoming_bytes, 1);
+        } else if incoming_bytes > existing_bytes {
+            self.enforce_lru_budget(now, incoming_bytes - existing_bytes, 0);
         }
 
         let base_posting = PostingEntry {
@@ -241,7 +368,13 @@ impl DhtStore {
         dom_entry.publishers.insert(record.publisher.clone());
         dom_entry.last_indexed_at = dom_entry.last_indexed_at.max(record.indexed_at);
 
-        // 5. Document metadata record
+        // 5. Document metadata record + LRU accounting
+        let tick = self.next_lru_tick();
+        if let Some(prev) = self.doc_bytes.insert(doc_key, incoming_bytes) {
+            self.estimated_index_bytes = self.estimated_index_bytes.saturating_sub(prev);
+        }
+        self.estimated_index_bytes = self.estimated_index_bytes.saturating_add(incoming_bytes);
+        self.doc_lru.insert(doc_key, AtomicU64::new(tick));
         self.documents.insert(doc_key, record);
         Ok(())
     }
@@ -285,10 +418,11 @@ impl DhtStore {
 
     pub fn get_document(&self, key: &DhtKey) -> Option<DocumentRecord> {
         let now = now_unix_secs();
-        self.documents
-            .get(key)
-            .filter(|d| !d.is_expired(now))
-            .cloned()
+        let doc = self.documents.get(key).filter(|d| !d.is_expired(now))?;
+        if let Some(stamp) = self.doc_lru.get(key) {
+            stamp.store(self.next_lru_tick(), Ordering::Relaxed);
+        }
+        Some(doc.clone())
     }
 
     pub fn get_postings(&self, ns: IndexNamespace, key: &DhtKey) -> Vec<PostingEntry> {
@@ -299,14 +433,58 @@ impl DhtStore {
             IndexNamespace::Temporal => &self.temporal_postings,
             _ => return Vec::new(),
         };
-        map.get(key)
+        let entries: Vec<PostingEntry> = map
+            .get(key)
             .map(|list| {
                 list.iter()
                     .filter(|p| p.expires_at > now && !self.tombstones.contains_key(&p.url))
                     .cloned()
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Bump LRU recency for every matched document hit
+        if !entries.is_empty() {
+            let tick = self.next_lru_tick();
+            for p in &entries {
+                let dk = DhtKey::document(&p.url);
+                if let Some(stamp) = self.doc_lru.get(&dk) {
+                    stamp.store(tick, Ordering::Relaxed);
+                }
+            }
+        }
+        entries
+    }
+
+    /// Store a signed domain favicon record in the DHT (`fav:v1:<domain>`).
+    pub fn put_favicon(&mut self, favicon: FaviconRecord) -> Result<()> {
+        let now = now_unix_secs();
+        favicon.verify(now)?;
+        if self.cfg.storage_role == StorageRole::Light {
+            return Ok(());
+        }
+        let key = DhtKey::favicon(&favicon.domain);
+        let incoming = estimate_favicon_bytes(&favicon);
+        let existing = self.favicon_bytes.get(&key).copied().unwrap_or(0);
+        if incoming > existing {
+            self.enforce_lru_budget(now, incoming - existing, 0);
+        }
+        if let Some(prev) = self.favicon_bytes.insert(key, incoming) {
+            self.estimated_index_bytes = self.estimated_index_bytes.saturating_sub(prev);
+        }
+        self.estimated_index_bytes = self.estimated_index_bytes.saturating_add(incoming);
+        self.favicon_lru
+            .insert(key, AtomicU64::new(self.next_lru_tick()));
+        self.favicons.insert(key, favicon);
+        Ok(())
+    }
+
+    pub fn get_favicon(&self, key: &DhtKey) -> Option<FaviconRecord> {
+        let now = now_unix_secs();
+        let fav = self.favicons.get(key).filter(|f| f.expires_at > now)?;
+        if let Some(stamp) = self.favicon_lru.get(key) {
+            stamp.store(self.next_lru_tick(), Ordering::Relaxed);
+        }
+        Some(fav.clone())
     }
 
     pub fn get_domain(&self, key: &DhtKey) -> Option<DomainRecord> {
@@ -348,7 +526,24 @@ impl DhtStore {
     }
 
     pub fn prune_expired(&mut self, now: u64) {
-        self.documents.retain(|_, d| d.expires_at > now);
+        let expired_docs: Vec<DhtKey> = self
+            .documents
+            .iter()
+            .filter(|(_, d)| d.expires_at <= now)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in expired_docs {
+            self.remove_document_key(&k);
+        }
+        let expired_favs: Vec<DhtKey> = self
+            .favicons
+            .iter()
+            .filter(|(_, f)| f.expires_at <= now)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in expired_favs {
+            self.remove_favicon_key(&k);
+        }
         for map in [
             &mut self.keyword_postings,
             &mut self.semantic_postings,
@@ -363,6 +558,101 @@ impl DhtStore {
             list.retain(|a| a.expires_at > now);
             !list.is_empty()
         });
+    }
+
+    /// Enforce both `max_documents` and the disk-percentage LRU byte budget by first pruning
+    /// expired records and then evicting the least recently used documents/favicons.
+    fn enforce_lru_budget(&mut self, now: u64, incoming_bytes: u64, incoming_docs: usize) {
+        let needs_doc_evict = |s: &Self| {
+            incoming_docs > 0 && s.documents.len().saturating_add(incoming_docs) > s.cfg.max_documents
+        };
+        let needs_byte_evict = |s: &Self| {
+            s.index_byte_cap > 0
+                && s.estimated_index_bytes.saturating_add(incoming_bytes) > s.index_byte_cap
+        };
+
+        if !needs_doc_evict(self) && !needs_byte_evict(self) {
+            return;
+        }
+        self.prune_expired(now);
+
+        while needs_doc_evict(self) || needs_byte_evict(self) {
+            if let Some(lru_doc_key) = self
+                .documents
+                .keys()
+                .min_by_key(|k| {
+                    self.doc_lru
+                        .get(k)
+                        .map(|a| a.load(Ordering::Relaxed))
+                        .unwrap_or(0)
+                })
+                .copied()
+            {
+                self.remove_document_key(&lru_doc_key);
+                self.lru_evictions = self.lru_evictions.saturating_add(1);
+                continue;
+            }
+            if let Some(lru_fav_key) = self
+                .favicons
+                .keys()
+                .min_by_key(|k| {
+                    self.favicon_lru
+                        .get(k)
+                        .map(|a| a.load(Ordering::Relaxed))
+                        .unwrap_or(0)
+                })
+                .copied()
+            {
+                self.remove_favicon_key(&lru_fav_key);
+                self.lru_evictions = self.lru_evictions.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn remove_document_key(&mut self, key: &DhtKey) {
+        if let Some(doc) = self.documents.remove(key) {
+            if let Some(sz) = self.doc_bytes.remove(key) {
+                self.estimated_index_bytes = self.estimated_index_bytes.saturating_sub(sz);
+            }
+            self.doc_lru.remove(key);
+            let url = doc.url;
+            for term in &doc.terms {
+                let kw = DhtKey::keyword(term);
+                if let Some(list) = self.keyword_postings.get_mut(&kw) {
+                    list.retain(|p| p.url != url);
+                    if list.is_empty() {
+                        self.keyword_postings.remove(&kw);
+                    }
+                }
+            }
+            for &cid in &doc.semantic_centroids {
+                let sk = DhtKey::semantic(&self.cfg.semantic_codebook_version, cid);
+                if let Some(list) = self.semantic_postings.get_mut(&sk) {
+                    list.retain(|p| p.url != url);
+                    if list.is_empty() {
+                        self.semantic_postings.remove(&sk);
+                    }
+                }
+            }
+            let tk = DhtKey::temporal(doc.indexed_at / 3600);
+            if let Some(list) = self.temporal_postings.get_mut(&tk) {
+                list.retain(|p| p.url != url);
+                if list.is_empty() {
+                    self.temporal_postings.remove(&tk);
+                }
+            }
+        }
+    }
+
+    fn remove_favicon_key(&mut self, key: &DhtKey) {
+        if self.favicons.remove(key).is_some() {
+            if let Some(sz) = self.favicon_bytes.remove(key) {
+                self.estimated_index_bytes = self.estimated_index_bytes.saturating_sub(sz);
+            }
+            self.favicon_lru.remove(key);
+        }
     }
 
     /// Build a signed `ManifestRecord` summarizing this node's current shard integrity hashes
@@ -437,6 +727,12 @@ impl DhtStore {
             attestation_keys: self.attestations.len(),
             temporal_keys: self.temporal_postings.len(),
             tombstones: self.tombstones.len(),
+            favicons: self.favicons.len(),
+            index_bytes_used: self.estimated_index_bytes,
+            index_byte_cap: self.index_byte_cap,
+            disk_total_bytes: self.disk_total_bytes,
+            max_disk_percent: self.cfg.max_disk_percent,
+            lru_evictions: self.lru_evictions,
         }
     }
 
@@ -576,4 +872,80 @@ mod tests {
         let after = store.get_postings(IndexNamespace::Keyword, &DhtKey::keyword("rust"));
         assert!(after.iter().all(|p| p.url != target_url));
     }
+
+    #[test]
+    fn lru_evicts_least_recently_used_documents_under_byte_cap() {
+        let mut store = DhtStore::new(DhtStoreConfig {
+            min_pow_bits: 0,
+            max_index_bytes: Some(2_800),
+            max_documents: 100,
+            ..Default::default()
+        });
+        let id = NodeIdentity::generate();
+
+        let r1 = make_record(&id, "https://a.example/one", &["alpha"], 0);
+        let r2 = make_record(&id, "https://b.example/two", &["beta"], 0);
+        store.put_document(r1).unwrap();
+        store.put_document(r2).unwrap();
+
+        // Touch r1 via get_document so r2 becomes the least recently used record
+        assert!(store.get_document(&DhtKey::document("https://a.example/one")).is_some());
+
+        let r3 = make_record(&id, "https://c.example/three", &["gamma"], 0);
+        store.put_document(r3).unwrap();
+
+        assert!(
+            store.get_document(&DhtKey::document("https://a.example/one")).is_some(),
+            "recently read document should survive LRU eviction"
+        );
+        assert!(
+            store.get_document(&DhtKey::document("https://b.example/two")).is_none(),
+            "least recently used document should be evicted under byte cap"
+        );
+        assert!(store.counts().lru_evictions >= 1);
+    }
+}
+
+fn estimate_doc_bytes(rec: &DocumentRecord) -> u64 {
+    let base = rec.url.len()
+        + rec.title.len()
+        + rec.content_hash.len()
+        + rec.publisher.len()
+        + rec.signature.len()
+        + 256;
+    let postings = (rec.terms.len() + rec.semantic_centroids.len() + 1) * 160;
+    (base + postings) as u64
+}
+
+fn estimate_favicon_bytes(fav: &FaviconRecord) -> u64 {
+    (fav.domain.len() + fav.data_uri.len() + fav.signature.len() + 192) as u64
+}
+
+/// Detect the hosting volume's total & available bytes using POSIX `df -k <path>` and compute
+/// a safe LRU byte cap of at most `max_disk_percent`% of total disk (and at most 50% of free space).
+pub fn detect_volume_disk_budget(path: &Path, max_disk_percent: f64) -> Option<(u64, u64)> {
+    let out = std::process::Command::new("df")
+        .arg("-k")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let data_line = text.lines().nth(1)?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    if cols.len() < 4 {
+        return None;
+    }
+    // POSIX `df -k`: Filesystem  1024-blocks  Used  Available ...
+    let total_kb: u64 = cols[1].parse().ok()?;
+    let avail_kb: u64 = cols[3].parse().ok()?;
+    let total_bytes = total_kb.saturating_mul(1024);
+    let avail_bytes = avail_kb.saturating_mul(1024);
+    let pct = max_disk_percent.clamp(0.1, 50.0) / 100.0;
+    let pct_cap = (total_bytes as f64 * pct) as u64;
+    let avail_guard = (avail_bytes as f64 * 0.50) as u64;
+    let cap_bytes = pct_cap.min(avail_guard).max(64 * 1024 * 1024);
+    Some((total_bytes, cap_bytes))
 }

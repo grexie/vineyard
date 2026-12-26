@@ -1,20 +1,141 @@
+use crate::crawler::{AutonomousCrawler, CrawlerConfig, CrawlerStats, RevisitPolicy};
 use crate::policy::LocalPolicy;
 use crate::verifier::{PageFetcher, SolidVerifier, VerifierConfig};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Semaphore;
+use url::Url;
+use vineyard_core::crypto::prefixed_sha256;
 use vineyard_core::record::{now_unix_secs, DEFAULT_RECORD_TTL_SECS};
 use vineyard_core::{
     classify_query_privacy, extract_terms, normalize_domain, normalize_url, AttestationRecord,
     AttestationStatus, DeletionTombstone, DiscoverySource, DocumentRecord, ExtractedDocument,
-    HashEmbedder, HeuristicScorer, ManifestRecord, NodeIdentity, QueryPrivacyClass, Result, Scorer,
-    ScoringContext, SemanticCodebook, SemanticEmbedder, VerifiedResult, VineyardError,
-    VINEYARD_EXTRACTOR_VERSION, VINEYARD_RECORD_VERSION,
+    FaviconRecord, HashEmbedder, HeuristicScorer, ManifestRecord, NodeIdentity, QueryPrivacyClass,
+    Result, Scorer, ScoringContext, SemanticCodebook, SemanticEmbedder, VerifiedResult,
+    VineyardError, VINEYARD_EXTRACTOR_VERSION, VINEYARD_RECORD_VERSION,
 };
 use vineyard_dht::{DhtNode, DhtNodeConfig, DhtStats, DhtTransport, HttpDhtTransport};
 use vineyard_providers::{ProviderInfo, ProviderRegistry, SearchProvider};
+
+const DEFAULT_FAVICON_TTL_SECS: u64 = 30 * 24 * 3600;
+
+/// Options for crawling a domain or seed URL directly into the Vineyard DHT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlOptions {
+    #[serde(default = "default_crawl_max_pages")]
+    pub max_pages: usize,
+    #[serde(default = "default_crawl_max_depth")]
+    pub max_depth: usize,
+}
+
+fn default_crawl_max_pages() -> usize {
+    12
+}
+
+fn default_crawl_max_depth() -> usize {
+    2
+}
+
+impl Default for CrawlOptions {
+    fn default() -> Self {
+        Self {
+            max_pages: default_crawl_max_pages(),
+            max_depth: default_crawl_max_depth(),
+        }
+    }
+}
+
+/// Summary returned after crawling a domain/URL into the Vineyard DHT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlResponse {
+    pub seed_url: String,
+    pub domain: String,
+    pub crawled_count: usize,
+    pub published_count: usize,
+    pub skipped_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_data_uri: Option<String>,
+    pub pages: Vec<VerifiedResult>,
+}
+
+/// Detect when a search input is directly a public URL or bare domain (e.g. `fortitude.grexie.com`
+/// or `https://fortitude.grexie.com/docs`) so Vineyard can crawl it and add its pages to the DHT.
+pub fn detect_direct_domain_or_url(input: &str) -> Option<String> {
+    let q = input.trim();
+    if q.is_empty() || q.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if q.starts_with("http://") || q.starts_with("https://") {
+        let canonical = normalize_url(q).ok()?;
+        let parsed = Url::parse(&canonical).ok()?;
+        let host = parsed.host_str()?;
+        if host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok() {
+            return None;
+        }
+        return Some(canonical);
+    }
+    // Reject emails, file paths, or arbitrary tokens
+    if q.contains('@') || q.contains('\\') || q.starts_with('/') || q.starts_with('.') {
+        return None;
+    }
+    let host_part = q
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    if !host_part.contains('.') || host_part.contains(':') {
+        return None;
+    }
+    if host_part.eq_ignore_ascii_case("localhost") || host_part.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = host_part.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+    }
+    let tld = labels.last()?.to_ascii_lowercase();
+    if tld.len() < 2 || tld.len() > 24 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    // Avoid treating common non-TLD code/document filenames (e.g. `Cargo.toml`, `styles.css`) as domains
+    const NON_DOMAIN_EXTS: &[&str] = &[
+        "txt", "json", "toml", "yaml", "yml", "lock", "css", "js", "ts", "tsx", "jsx", "html",
+        "htm", "png", "jpg", "jpeg", "svg", "gif", "webp", "ico", "pdf", "wasm", "solid", "cpp",
+        "hpp", "java", "xml", "csv", "sql", "env", "log", "zip", "tar", "gz", "mp3", "mp4",
+    ];
+    if NON_DOMAIN_EXTS.contains(&tld.as_str()) {
+        return None;
+    }
+    normalize_url(&format!("https://{q}")).ok()
+}
+
+fn is_crawlable_page_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let path_lower = url.path().to_ascii_lowercase();
+    const SKIP_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif", ".css", ".js",
+        ".mjs", ".cjs", ".map", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pdf", ".zip", ".tar",
+        ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".mp3", ".mp4", ".webm", ".ogg", ".wav",
+        ".mov", ".avi", ".wasm", ".solid", ".json", ".xml", ".rss", ".atom", ".dmg", ".exe",
+    ];
+    !SKIP_EXTS.iter().any(|ext| path_lower.ends_with(ext))
+}
 
 /// Query execution privacy & routing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,6 +233,8 @@ pub struct VineyardConfig {
     pub publish_pow_bits: u32,
     /// TTL (seconds) for newly published DHT records.
     pub publish_ttl_secs: u64,
+    /// Autonomous distributed background crawler configuration (4 Mbps default ceiling).
+    pub crawler: CrawlerConfig,
 }
 
 impl Default for VineyardConfig {
@@ -126,6 +249,7 @@ impl Default for VineyardConfig {
             min_dht_quality_threshold: 0.45,
             publish_pow_bits: 8,
             publish_ttl_secs: DEFAULT_RECORD_TTL_SECS,
+            crawler: CrawlerConfig::default(),
         }
     }
 }
@@ -153,6 +277,7 @@ impl VineyardConfig {
             min_dht_quality_threshold: 0.35,
             publish_pow_bits: 10,
             publish_ttl_secs: DEFAULT_RECORD_TTL_SECS,
+            crawler: CrawlerConfig::default(),
         }
     }
 }
@@ -174,6 +299,8 @@ pub struct VineyardNode {
     codebook: SemanticCodebook,
     policy: Arc<RwLock<LocalPolicy>>,
     verify_semaphore: Arc<Semaphore>,
+    crawler: Arc<AutonomousCrawler>,
+    foreground_searches: Arc<AtomicUsize>,
 }
 
 impl VineyardNode {
@@ -215,6 +342,7 @@ impl VineyardNode {
             256,
             embedder.dimension(),
         );
+        let crawler = AutonomousCrawler::new(cfg.crawler.clone(), dht.node_id().to_hex());
         Arc::new(Self {
             cfg,
             identity,
@@ -226,6 +354,8 @@ impl VineyardNode {
             codebook,
             policy,
             verify_semaphore: sem,
+            crawler,
+            foreground_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -258,6 +388,36 @@ impl VineyardNode {
         &self.verifier
     }
 
+    pub fn crawler(&self) -> &Arc<AutonomousCrawler> {
+        &self.crawler
+    }
+
+    pub fn crawler_stats(&self) -> CrawlerStats {
+        self.crawler.stats()
+    }
+
+    pub fn start_autonomous_crawler(self: &Arc<Self>) {
+        self.crawler.clone().spawn_background_loop(self.clone());
+    }
+
+    pub(crate) fn active_foreground_searches(&self) -> usize {
+        self.foreground_searches.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_domain_blocked(&self, domain: &str) -> bool {
+        self.policy
+            .read()
+            .expect("policy lock")
+            .is_domain_blocked(domain)
+    }
+
+    pub(crate) async fn score_document(
+        &self,
+        ctx: &ScoringContext<'_>,
+    ) -> vineyard_core::CandidateScores {
+        self.scorer.score(ctx).await
+    }
+
     pub fn register_provider(&self, provider: Arc<dyn SearchProvider>) {
         self.providers
             .write()
@@ -287,7 +447,8 @@ impl VineyardNode {
         options: SearchOptions,
         tx: tokio::sync::mpsc::Sender<SearchEvent>,
     ) -> Result<SearchResponse> {
-        let privacy = classify_query_privacy(query);
+        let trimmed = query.trim();
+        let privacy = classify_query_privacy(trimmed);
         let used_dht = match options.mode {
             SearchMode::DhtOnly => true,
             SearchMode::ProviderOnly => false,
@@ -299,7 +460,45 @@ impl VineyardNode {
                 used_dht,
             })
             .await;
-        let resp = self.search(query, options).await?;
+
+        // Direct domain/URL input (e.g. `fortitude.grexie.com`): crawl & index pages live into DHT
+        if options.mode != SearchMode::DhtOnly {
+            if let Some(seed_url) = detect_direct_domain_or_url(trimmed) {
+                let (page_tx, mut page_rx) = tokio::sync::mpsc::channel::<VerifiedResult>(32);
+                let forward_tx = tx.clone();
+                let fwd_handle = tokio::spawn(async move {
+                    while let Some(page) = page_rx.recv().await {
+                        let _ = forward_tx.send(SearchEvent::Result { result: page }).await;
+                    }
+                });
+                let crawl_opts = CrawlOptions {
+                    max_pages: options.limit.clamp(1, 16),
+                    max_depth: 2,
+                };
+                let crawl = self
+                    .crawl_domain_internal(&seed_url, crawl_opts, Some(page_tx))
+                    .await?;
+                let _ = fwd_handle.await;
+                let resp = SearchResponse {
+                    query: trimmed.to_string(),
+                    privacy_class: privacy.class,
+                    privacy_reasons: privacy.reasons,
+                    used_dht: true,
+                    used_provider: Some("direct-crawl".into()),
+                    dht_candidate_count: crawl.crawled_count,
+                    published_count: crawl.published_count,
+                    results: crawl.pages,
+                };
+                let _ = tx
+                    .send(SearchEvent::Complete {
+                        response: resp.clone(),
+                    })
+                    .await;
+                return Ok(resp);
+            }
+        }
+
+        let resp = self.search(trimmed, options).await?;
         for r in &resp.results {
             let _ = tx.send(SearchEvent::Result { result: r.clone() }).await;
         }
@@ -309,6 +508,278 @@ impl VineyardNode {
             })
             .await;
         Ok(resp)
+    }
+
+    /// Resolve a domain's favicon from the Vineyard DHT (`fav:v1:<domain>`), falling back to an
+    /// SSRF-safe live fetch and caching the signed `FaviconRecord` in the DHT when `allow_publish`
+    /// is true.
+    pub async fn resolve_favicon(
+        &self,
+        domain: &str,
+        page_url: &str,
+        favicon_href: Option<&str>,
+        allow_publish: bool,
+    ) -> Option<String> {
+        let domain_norm = domain.trim().to_ascii_lowercase();
+        if domain_norm.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.dht.get_favicon(&domain_norm).await {
+            return Some(cached.data_uri);
+        }
+        let (mime, data_uri) = self.verifier.fetch_favicon(page_url, favicon_href).await?;
+        if allow_publish {
+            let now = now_unix_secs();
+            let mut rec = FaviconRecord {
+                version: VINEYARD_RECORD_VERSION,
+                domain: domain_norm,
+                content_type: mime,
+                content_hash: prefixed_sha256(data_uri.as_bytes()),
+                data_uri: data_uri.clone(),
+                fetched_at: now,
+                expires_at: now + DEFAULT_FAVICON_TTL_SECS,
+                publisher: String::new(),
+                signature: String::new(),
+            };
+            let use_ephemeral = self
+                .policy
+                .read()
+                .expect("policy lock")
+                .ephemeral_publish_identity;
+            if use_ephemeral {
+                let ephemeral = NodeIdentity::generate();
+                rec.sign(&ephemeral);
+            } else {
+                rec.sign(&self.identity);
+            }
+            let _ = self.dht.publish_favicon(rec).await;
+        }
+        Some(data_uri)
+    }
+
+    /// Crawl a public domain or seed URL (e.g. `fortitude.grexie.com`), verify each discovered
+    /// same-domain page inside the Solid `wasip2` sandbox, cache its favicon in the DHT, and
+    /// publish all verified public pages to the Vineyard DHT.
+    pub async fn crawl_domain(
+        &self,
+        domain_or_url: &str,
+        opts: CrawlOptions,
+    ) -> Result<CrawlResponse> {
+        self.crawl_domain_internal(domain_or_url, opts, None).await
+    }
+
+    /// Streaming variant of [`VineyardNode::crawl_domain`] emitting each verified page as soon as
+    /// it finishes Solid verification and DHT publication.
+    pub async fn crawl_domain_stream(
+        &self,
+        domain_or_url: &str,
+        opts: CrawlOptions,
+        page_tx: tokio::sync::mpsc::Sender<VerifiedResult>,
+    ) -> Result<CrawlResponse> {
+        self.crawl_domain_internal(domain_or_url, opts, Some(page_tx))
+            .await
+    }
+
+    async fn crawl_domain_internal(
+        &self,
+        domain_or_url: &str,
+        opts: CrawlOptions,
+        page_tx: Option<tokio::sync::mpsc::Sender<VerifiedResult>>,
+    ) -> Result<CrawlResponse> {
+        let trimmed = domain_or_url.trim();
+        let seed_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            normalize_url(trimmed)?
+        } else {
+            detect_direct_domain_or_url(trimmed)
+                .ok_or_else(|| VineyardError::InvalidUrl(format!("not a valid public domain or URL: {trimmed}")))?
+        };
+        let seed_domain = normalize_domain(&seed_url)?;
+        let policy_snapshot = self.policy.read().expect("policy lock").clone();
+        if policy_snapshot.is_domain_blocked(&seed_domain) {
+            return Err(VineyardError::PolicyBlocked(format!(
+                "domain '{seed_domain}' is on local blocklist"
+            )));
+        }
+
+        let max_pages = opts.max_pages.clamp(1, 25);
+        let max_depth = opts.max_depth.clamp(0, 3);
+        let allow_publish = policy_snapshot.allow_dht_publish;
+        let concurrency = self.cfg.max_concurrent_verifications.clamp(1, 6);
+
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        let mut queued: HashSet<String> = HashSet::new();
+        let mut seen_final: HashSet<String> = HashSet::new();
+        queue.push_back((seed_url.clone(), 0));
+        queued.insert(seed_url.clone());
+
+        let mut pages: Vec<VerifiedResult> = Vec::new();
+        let mut crawled_count = 0usize;
+        let mut published_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut cached_favicon: Option<String> = None;
+        let mut favicon_resolved = false;
+
+        while !queue.is_empty() && crawled_count < max_pages {
+            let remaining = max_pages - crawled_count;
+            let batch_size = remaining.min(concurrency);
+            let mut batch = Vec::with_capacity(batch_size);
+            while batch.len() < batch_size {
+                if let Some(item) = queue.pop_front() {
+                    batch.push(item);
+                } else {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+
+            let fetched: Vec<_> = stream::iter(batch)
+                .map(|(url, depth)| {
+                    let verifier = self.verifier.clone();
+                    let sem = self.verify_semaphore.clone();
+                    async move {
+                        let _permit = sem.acquire().await.ok()?;
+                        let res = verifier.fetch_and_verify(&url).await;
+                        Some((url, depth, res))
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .filter_map(|x| async move { x })
+                .collect()
+                .await;
+
+            let now = now_unix_secs();
+            for (_req_url, depth, fetch_res) in fetched {
+                let Ok(sandbox_report) = fetch_res else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let doc = sandbox_report.document;
+                let final_domain = normalize_domain(&doc.final_url).unwrap_or_default();
+                if final_domain != seed_domain {
+                    skipped_count += 1;
+                    continue;
+                }
+                if !seen_final.insert(doc.final_url.clone()) {
+                    continue;
+                }
+
+                // Resolve & cache the site's favicon in the DHT once per crawled domain
+                if !favicon_resolved {
+                    cached_favicon = self
+                        .resolve_favicon(
+                            &seed_domain,
+                            &doc.final_url,
+                            doc.favicon_url.as_deref(),
+                            allow_publish,
+                        )
+                        .await;
+                    favicon_resolved = true;
+                }
+
+                if doc.noindex || self.dht.is_tombstoned(&doc.url) {
+                    skipped_count += 1;
+                    continue;
+                }
+
+                let domain_prior = policy_snapshot.domain_prior(&seed_domain);
+                let scores = self
+                    .scorer
+                    .score(&ScoringContext {
+                        query: &seed_domain,
+                        document: &doc,
+                        expected_content_hash: None,
+                        verified_live: true,
+                        attestation_count: 0,
+                        corroborating_domains: 1,
+                        indexed_at: now,
+                        now_unix: now,
+                        domain_trust_prior: domain_prior,
+                    })
+                    .await;
+
+                if scores.injection > policy_snapshot.max_injection_risk {
+                    skipped_count += 1;
+                    continue;
+                }
+
+                // Enqueue newly discovered same-domain links extracted safely inside Solid
+                if depth < max_depth {
+                    if let Ok(base) = Url::parse(&doc.final_url) {
+                        for raw_href in &doc.links {
+                            if let Ok(mut joined) = base.join(raw_href) {
+                                joined.set_fragment(None);
+                                if !is_crawlable_page_url(&joined) {
+                                    continue;
+                                }
+                                let Ok(norm) = normalize_url(joined.as_str()) else {
+                                    continue;
+                                };
+                                let Ok(link_dom) = normalize_domain(&norm) else {
+                                    continue;
+                                };
+                                if link_dom == seed_domain && queued.insert(norm.clone()) {
+                                    queue.push_back((norm, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut published = false;
+                if allow_publish && scores.spam < 0.70 {
+                    let rec = self.build_signed_document_record(&doc);
+                    if self.dht.publish_document(rec).await.is_ok() {
+                        published = true;
+                        published_count += 1;
+                    }
+                    // Seed autonomous background frontier for future adaptive refresh
+                    self.crawler
+                        .enqueue_url(&doc.final_url, RevisitPolicy::infer_from_url(&doc.final_url));
+                }
+
+                crawled_count += 1;
+                let verified = VerifiedResult {
+                    url: doc.url,
+                    final_url: doc.final_url,
+                    title: doc.title,
+                    excerpt: doc.excerpt,
+                    body_text: doc.body_text,
+                    content_hash: doc.content_hash,
+                    language: doc.language,
+                    favicon_data_uri: cached_favicon.clone(),
+                    discovered_via: DiscoverySource::LocalProvider,
+                    provider_name: Some("direct-crawl".into()),
+                    verified_live: true,
+                    hash_matched: true,
+                    attestation_count: 0,
+                    published_to_dht: published,
+                    indexed_at: now,
+                    scores,
+                };
+                if let Some(ref tx) = page_tx {
+                    let _ = tx.send(verified.clone()).await;
+                }
+                pages.push(verified);
+            }
+        }
+
+        if pages.is_empty() && crawled_count == 0 {
+            return Err(VineyardError::FetchError(format!(
+                "could not crawl any public pages from {seed_url}"
+            )));
+        }
+
+        Ok(CrawlResponse {
+            seed_url,
+            domain: seed_domain,
+            crawled_count,
+            published_count,
+            skipped_count,
+            favicon_data_uri: cached_favicon,
+            pages,
+        })
     }
 
     pub fn add_blocklist_domain(&self, domain: impl Into<String>) {
@@ -393,6 +864,16 @@ impl VineyardNode {
             )));
         }
 
+        let allow_publish = self.policy.read().expect("policy lock").allow_dht_publish;
+        let favicon_data_uri = self
+            .resolve_favicon(
+                &domain,
+                &doc.final_url,
+                doc.favicon_url.as_deref(),
+                allow_publish && !doc.noindex,
+            )
+            .await;
+
         Ok(VerifiedResult {
             url: doc.url,
             final_url: doc.final_url,
@@ -401,6 +882,7 @@ impl VineyardNode {
             body_text: doc.body_text,
             content_hash: doc.content_hash,
             language: doc.language,
+            favicon_data_uri,
             discovered_via: DiscoverySource::LocalProvider,
             provider_name: None,
             verified_live: true,
@@ -434,6 +916,11 @@ impl VineyardNode {
             ));
         }
         let rec = self.build_signed_document_record(&doc);
+        if let Ok(domain) = normalize_domain(&doc.final_url) {
+            let _ = self
+                .resolve_favicon(&domain, &doc.final_url, doc.favicon_url.as_deref(), true)
+                .await;
+        }
         self.dht.publish_document(rec.clone()).await?;
         Ok(rec)
     }
@@ -450,9 +937,44 @@ impl VineyardNode {
             return Err(VineyardError::InvalidRecord("query cannot be empty".into()));
         }
 
+        // Signal background crawler to yield while an interactive foreground search runs
+        struct ForegroundGuard(Arc<AtomicUsize>);
+        impl Drop for ForegroundGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.foreground_searches.fetch_add(1, Ordering::Relaxed);
+        let _fg_guard = ForegroundGuard(self.foreground_searches.clone());
+
         let limit = options.limit.clamp(1, 32);
         let privacy_report = classify_query_privacy(query);
         let now = now_unix_secs();
+
+        // Direct domain/URL input (e.g. `fortitude.grexie.com`): crawl & index pages directly into DHT!
+        if options.mode != SearchMode::DhtOnly {
+            if let Some(seed_url) = detect_direct_domain_or_url(query) {
+                let crawl = self
+                    .crawl_domain(
+                        &seed_url,
+                        CrawlOptions {
+                            max_pages: limit.clamp(1, 16),
+                            max_depth: 2,
+                        },
+                    )
+                    .await?;
+                return Ok(SearchResponse {
+                    query: query.to_string(),
+                    privacy_class: privacy_report.class,
+                    privacy_reasons: privacy_report.reasons,
+                    used_dht: true,
+                    used_provider: Some("direct-crawl".into()),
+                    dht_candidate_count: crawl.crawled_count,
+                    published_count: crawl.published_count,
+                    results: crawl.pages,
+                });
+            }
+        }
 
         // Determine whether DHT lookup and DHT publication are permitted for this query
         let use_dht = match options.mode {
@@ -472,6 +994,7 @@ impl VineyardNode {
 
         let mut verified_results: Vec<VerifiedResult> = Vec::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
+        let mut favicon_hints: HashMap<String, (String, Option<String>, bool)> = HashMap::new();
         let mut dht_candidate_count = 0usize;
         let mut published_count = 0usize;
 
@@ -584,6 +1107,9 @@ impl VineyardNode {
                 }
 
                 if seen_urls.insert(doc.url.clone()) {
+                    favicon_hints
+                        .entry(cand.domain.clone())
+                        .or_insert_with(|| (doc.final_url.clone(), doc.favicon_url.clone(), allow_publish));
                     verified_results.push(VerifiedResult {
                         url: doc.url,
                         final_url: doc.final_url,
@@ -592,6 +1118,7 @@ impl VineyardNode {
                         body_text: doc.body_text,
                         content_hash: doc.content_hash,
                         language: doc.language,
+                        favicon_data_uri: None,
                         discovered_via: cand.discovered_via,
                         provider_name: None,
                         verified_live: true,
@@ -754,6 +1281,13 @@ impl VineyardNode {
                     }
 
                     if seen_urls.insert(doc.url.clone()) {
+                        favicon_hints.entry(domain.clone()).or_insert_with(|| {
+                            (
+                                doc.final_url.clone(),
+                                doc.favicon_url.clone(),
+                                allow_publish && !doc.noindex,
+                            )
+                        });
                         verified_results.push(VerifiedResult {
                             url: doc.url,
                             final_url: doc.final_url,
@@ -762,6 +1296,7 @@ impl VineyardNode {
                             body_text: doc.body_text,
                             content_hash: doc.content_hash,
                             language: doc.language,
+                            favicon_data_uri: None,
                             discovered_via: DiscoverySource::LocalProvider,
                             provider_name: Some(provider_name.clone()),
                             verified_live: true,
@@ -795,6 +1330,44 @@ impl VineyardNode {
         }
         ordered.truncate(limit);
 
+        // Resolve DHT-cached favicons CONCURRENTLY for the final results (capped at 2s total so
+        // slow third-party icons can never stall an interactive search!)
+        let unique_domains: Vec<(String, String, Option<String>, bool)> = ordered
+            .iter()
+            .filter_map(|r| {
+                let dom = normalize_domain(&r.final_url).ok()?;
+                let (page_url, href, can_pub) = favicon_hints.remove(&dom)?;
+                Some((dom, page_url, href, can_pub))
+            })
+            .collect();
+
+        if !unique_domains.is_empty() {
+            let resolved_map: HashMap<String, Option<String>> = tokio::time::timeout(
+                std::time::Duration::from_millis(2_200),
+                stream::iter(unique_domains)
+                    .map(|(dom, page_url, href, can_pub)| async move {
+                        let uri = self
+                            .resolve_favicon(&dom, &page_url, href.as_deref(), can_pub)
+                            .await;
+                        (dom, uri)
+                    })
+                    .buffer_unordered(8)
+                    .collect::<HashMap<String, Option<String>>>(),
+            )
+            .await
+            .unwrap_or_default();
+
+            for r in &mut ordered {
+                if r.favicon_data_uri.is_none() {
+                    if let Ok(dom) = normalize_domain(&r.final_url) {
+                        if let Some(Some(uri)) = resolved_map.get(&dom) {
+                            r.favicon_data_uri = Some(uri.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(SearchResponse {
             query: query.to_string(),
             privacy_class: privacy_report.class,
@@ -807,7 +1380,7 @@ impl VineyardNode {
         })
     }
 
-    fn build_signed_document_record(&self, doc: &ExtractedDocument) -> DocumentRecord {
+    pub(crate) fn build_signed_document_record(&self, doc: &ExtractedDocument) -> DocumentRecord {
         let now = now_unix_secs();
         let emb_text = format!("{} {}", doc.title, doc.excerpt);
         let emb = self.embedder.embed(&emb_text);
