@@ -102,6 +102,7 @@ pub fn serve_skill(
 }
 
 fn render_skill_html(md: &str, origin: &str) -> String {
+    let origin_escaped = escape_html(origin);
     let (frontmatter, body_md) = split_frontmatter(md);
     let body_html = markdown_to_html(body_md);
     let meta_badge = if frontmatter.is_empty() {
@@ -120,6 +121,20 @@ fn render_skill_html(md: &str, origin: &str) -> String {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Vineyard — Agent Skill (SKILL.md)</title>
+  <meta name="description" content="Connect AI agents to Vineyard via Passkey OAuth 2.1 + Streamable HTTP MCP and WebSocket search." />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Vineyard" />
+  <meta property="og:title" content="Vineyard — Agent Skill &amp; MCP Server" />
+  <meta property="og:description" content="Connect AI agents to Vineyard via Passkey OAuth 2.1, Streamable HTTP MCP, and live WebSocket search." />
+  <meta property="og:url" content="{origin_escaped}/SKILL.md" />
+  <meta property="og:image" content="{origin_escaped}/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Vineyard — Agent Skill &amp; MCP Server" />
+  <meta name="twitter:description" content="Connect AI agents to Vineyard via Passkey OAuth 2.1, Streamable HTTP MCP, and live WebSocket search." />
+  <meta name="twitter:image" content="{origin_escaped}/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     :root {{

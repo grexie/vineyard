@@ -201,8 +201,17 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                     );
                     return;
                 }
-                "/" | "/index.html" | "/search" => {
-                    serve_public_file(response_out, "index.html", "text/html; charset=utf-8");
+                "/" | "/index.html" => {
+                    let has_query = query_param(query_str, "q")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                    serve_index_html(response_out, &origin, !has_query);
+                    return;
+                }
+                "/search" => {
+                    // Never emit social link previews on search result URLs so shared queries
+                    // do not unfurl or get indexed.
+                    serve_index_html(response_out, &origin, false);
                     return;
                 }
                 "/opensearch.xml" => {
@@ -236,6 +245,10 @@ impl wasi::exports::http::incoming_handler::Guest for VineyardWebApp {
                 }
                 "/favicon.svg" => {
                     serve_public_file(response_out, "favicon.svg", "image/svg+xml");
+                    return;
+                }
+                "/og-image.png" => {
+                    serve_public_file(response_out, "og-image.png", "image/png");
                     return;
                 }
                 "/install.sh" => {
@@ -2117,6 +2130,74 @@ pub(crate) fn random_b64url(len: usize) -> String {
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// Serve `index.html` with Open Graph / Twitter Card social previews on the landing page
+/// (`include_social_preview = true`), and strictly WITHOUT social previews + with `noindex` /
+/// `no-store` headers on `/search` result URLs.
+fn serve_index_html(
+    response_out: ResponseOutparam,
+    origin: &str,
+    include_social_preview: bool,
+) {
+    let Ok(mut file) = File::open("/public/index.html") else {
+        send_error(response_out, 404, "index.html not found");
+        return;
+    };
+    let mut html = String::new();
+    if file.read_to_string(&mut html).is_err() {
+        send_error(response_out, 500, "failed to read index.html");
+        return;
+    }
+
+    let head_inject = if include_social_preview {
+        let img_url = format!("{origin}/og-image.png");
+        let page_url = format!("{origin}/");
+        format!(
+            r##"  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Vineyard" />
+  <meta property="og:title" content="Vineyard" />
+  <meta property="og:description" content="Decentralised search, verified locally." />
+  <meta property="og:url" content="{page_url}" />
+  <meta property="og:image" content="{img_url}" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Vineyard — Decentralised search, verified locally." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Vineyard" />
+  <meta name="twitter:description" content="Decentralised search, verified locally." />
+  <meta name="twitter:image" content="{img_url}" />
+  <meta name="theme-color" content="#6d28d9" />
+</head>"##
+        )
+    } else {
+        r#"  <meta name="robots" content="noindex, nofollow, noarchive" />
+</head>"#
+            .to_string()
+    };
+
+    let rendered = html.replacen("</head>", &head_inject, 1);
+    let headers = Fields::new();
+    let _ = headers.set(
+        &"content-type".to_string(),
+        &[b"text/html; charset=utf-8".to_vec()],
+    );
+    let _ = headers.set(
+        &"cache-control".to_string(),
+        &[b"no-store".to_vec()],
+    );
+    let _ = headers.set(
+        &"referrer-policy".to_string(),
+        &[b"no-referrer".to_vec()],
+    );
+    if !include_social_preview {
+        let _ = headers.set(
+            &"x-robots-tag".to_string(),
+            &[b"noindex, nofollow, noarchive".to_vec()],
+        );
+    }
+    send_bytes(response_out, 200, headers, rendered.as_bytes());
 }
 
 fn serve_public_file(response_out: ResponseOutparam, rel_name: &str, content_type: &str) {
