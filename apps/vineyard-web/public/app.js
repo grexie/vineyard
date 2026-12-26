@@ -1021,9 +1021,37 @@ async function init() {
     enterHomeMode();
   });
 
-  // Header Chrome & Safari install buttons
-  $("btn-install-chrome").addEventListener("click", () => openInstallModal("chrome"));
-  $("btn-install-safari").addEventListener("click", () => openInstallModal("safari"));
+  // Header single Install dropdown menu
+  const closeInstallMenu = () => {
+    $("install-menu")?.classList.add("hidden");
+    $("btn-install-menu")?.setAttribute("aria-expanded", "false");
+  };
+  $("btn-install-menu")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const menu = $("install-menu");
+    const opening = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !opening);
+    $("btn-install-menu").setAttribute("aria-expanded", String(opening));
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#install-dropdown")) closeInstallMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeInstallMenu();
+  });
+
+  $("btn-install-chrome").addEventListener("click", () => {
+    closeInstallMenu();
+    openInstallModal("chrome");
+  });
+  $("btn-install-safari").addEventListener("click", () => {
+    closeInstallMenu();
+    openInstallModal("safari");
+  });
+  $("btn-install-node")?.addEventListener("click", () => {
+    closeInstallMenu();
+    openModal();
+  });
   $("btn-close-install").addEventListener("click", closeInstallModal);
   $("install-modal").addEventListener("click", (e) => {
     if (e.target === $("install-modal")) closeInstallModal();
