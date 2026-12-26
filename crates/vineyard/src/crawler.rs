@@ -391,16 +391,23 @@ fn is_crawlable_html_url(raw: &str) -> bool {
     !SKIP_EXTS.iter().any(|ext| path_lower.ends_with(ext))
 }
 
+/// Unified internal state protected by a single Mutex (prevents any lock-order deadlock
+/// across concurrent crawler workers, foreground search link feeding, and stats queries).
+#[derive(Default)]
+struct CrawlerState {
+    frontier: VecDeque<FrontierTask>,
+    in_frontier: HashSet<String>,
+    visited_urls: HashSet<String>,
+    domain_queued_counts: HashMap<String, usize>,
+    domain_state: HashMap<String, DomainState>,
+}
+
 /// Autonomous background crawler owned by a `VineyardNode`.
 pub struct AutonomousCrawler {
     cfg: CrawlerConfig,
     node_id_hex: String,
-    frontier: Mutex<VecDeque<FrontierTask>>,
-    in_frontier: Mutex<HashSet<String>>,
-    visited_urls: Mutex<HashSet<String>>,
-    domain_queued_counts: Mutex<HashMap<String, usize>>,
+    state: Mutex<CrawlerState>,
     robots_cache: Mutex<HashMap<String, CachedRobots>>,
-    domain_state: Mutex<HashMap<String, DomainState>>,
     budget: Mutex<BandwidthBudget>,
     pages_crawled: AtomicU64,
     pages_published: AtomicU64,
@@ -415,12 +422,8 @@ impl AutonomousCrawler {
         Arc::new(Self {
             cfg,
             node_id_hex,
-            frontier: Mutex::new(VecDeque::new()),
-            in_frontier: Mutex::new(HashSet::new()),
-            visited_urls: Mutex::new(HashSet::new()),
-            domain_queued_counts: Mutex::new(HashMap::new()),
+            state: Mutex::new(CrawlerState::default()),
             robots_cache: Mutex::new(HashMap::new()),
-            domain_state: Mutex::new(HashMap::new()),
             budget: Mutex::new(budget),
             pages_crawled: AtomicU64::new(0),
             pages_published: AtomicU64::new(0),
@@ -446,21 +449,19 @@ impl AutonomousCrawler {
         let Ok(domain) = normalize_domain(&canonical) else {
             return false;
         };
-        if self.visited_urls.lock().expect("visited lock").contains(&canonical) {
+        let mut st = self.state.lock().expect("crawler state lock");
+        if st.visited_urls.contains(&canonical) {
             return false;
         }
-        let mut seen = self.in_frontier.lock().expect("frontier seen lock");
-        let mut q = self.frontier.lock().expect("frontier queue lock");
-        let mut dom_counts = self.domain_queued_counts.lock().expect("domain counts lock");
-        let dom_count = dom_counts.get(&domain).copied().unwrap_or(0);
-        if q.len() >= self.cfg.max_frontier_urls
+        let dom_count = st.domain_queued_counts.get(&domain).copied().unwrap_or(0);
+        if st.frontier.len() >= self.cfg.max_frontier_urls
             || dom_count >= MAX_FRONTIER_URLS_PER_DOMAIN
-            || !seen.insert(canonical.clone())
+            || !st.in_frontier.insert(canonical.clone())
         {
             return false;
         }
-        *dom_counts.entry(domain.clone()).or_insert(0) += 1;
-        q.push_back(FrontierTask {
+        *st.domain_queued_counts.entry(domain.clone()).or_insert(0) += 1;
+        st.frontier.push_back(FrontierTask {
             url: canonical,
             domain,
             due_at: now_unix_secs(),
@@ -473,22 +474,24 @@ impl AutonomousCrawler {
 
     /// Record an external peer's advisory domain lease so this node avoids duplicate crawling.
     pub fn observe_peer_lease(&self, lease: CrawlLease) {
-        let mut map = self.domain_state.lock().expect("domain state lock");
-        let entry = map.entry(lease.domain.clone()).or_default();
+        let mut st = self.state.lock().expect("crawler state lock");
+        let entry = st.domain_state.entry(lease.domain.clone()).or_default();
         entry.lease = Some(lease);
     }
 
     /// Snapshot live crawler statistics.
     pub fn stats(&self) -> CrawlerStats {
         let now = now_unix_secs();
-        let frontier_size = self.frontier.lock().expect("frontier lock").len();
-        let active_leases = self
-            .domain_state
-            .lock()
-            .expect("domain state lock")
-            .values()
-            .filter(|d| d.lease.as_ref().map(|l| l.is_active(now)).unwrap_or(false))
-            .count();
+        let (frontier_size, active_leases) = {
+            let st = self.state.lock().expect("crawler state lock");
+            let fs = st.frontier.len();
+            let al = st
+                .domain_state
+                .values()
+                .filter(|d| d.lease.as_ref().map(|l| l.is_active(now)).unwrap_or(false))
+                .count();
+            (fs, al)
+        };
         let monthly_bytes_used = {
             let mut b = self.budget.lock().expect("budget lock");
             b.refill(&self.cfg);
@@ -534,11 +537,11 @@ impl AutonomousCrawler {
 
         // Mark URL as visited (bounded) so dead/non-HTML links aren't re-fetched in a loop
         {
-            let mut visited = self.visited_urls.lock().expect("visited lock");
-            if visited.len() >= MAX_VISITED_URLS {
-                visited.clear();
+            let mut st = self.state.lock().expect("crawler state lock");
+            if st.visited_urls.len() >= MAX_VISITED_URLS {
+                st.visited_urls.clear();
             }
-            visited.insert(task.url.clone());
+            st.visited_urls.insert(task.url.clone());
         }
 
         // Check local domain blocklist before touching the network
@@ -564,8 +567,8 @@ impl AutonomousCrawler {
 
         // Refresh short-lived advisory lease + politeness window (incorporating robots Crawl-delay)
         {
-            let mut map = self.domain_state.lock().expect("domain state lock");
-            let st = map.entry(task.domain.clone()).or_default();
+            let mut cs = self.state.lock().expect("crawler state lock");
+            let st = cs.domain_state.entry(task.domain.clone()).or_default();
             st.next_allowed_at = now_unix_secs().saturating_add(domain_delay);
             st.lease = Some(CrawlLease {
                 domain: task.domain.clone(),
@@ -593,8 +596,8 @@ impl AutonomousCrawler {
         // Exponential backoff on HTTP 429 / 503
         if raw.http_status == 429 || raw.http_status == 503 {
             let retry_after = {
-                let mut map = self.domain_state.lock().expect("domain state lock");
-                let st = map.entry(task.domain.clone()).or_default();
+                let mut cs = self.state.lock().expect("crawler state lock");
+                let st = cs.domain_state.entry(task.domain.clone()).or_default();
                 let next_bo = if st.backoff_secs == 0 {
                     30
                 } else {
@@ -618,8 +621,8 @@ impl AutonomousCrawler {
 
         // Reset backoff after a healthy non-throttled response
         {
-            let mut map = self.domain_state.lock().expect("domain state lock");
-            if let Some(st) = map.get_mut(&task.domain) {
+            let mut cs = self.state.lock().expect("crawler state lock");
+            if let Some(st) = cs.domain_state.get_mut(&task.domain) {
                 st.backoff_secs = 0;
             }
         }
@@ -854,17 +857,17 @@ impl AutonomousCrawler {
     }
 
     fn pop_next_ready_task(&self, now_unix: u64) -> PopResult {
-        let mut q = self.frontier.lock().expect("frontier queue lock");
-        if q.is_empty() {
+        let mut cs = self.state.lock().expect("crawler state lock");
+        if cs.frontier.is_empty() {
             return PopResult::Empty;
         }
-        let mut domain_map = self.domain_state.lock().expect("domain state lock");
-        let len = q.len();
+        let len = cs.frontier.len();
         for _ in 0..len {
-            let Some(task) = q.pop_front() else {
+            let Some(task) = cs.frontier.pop_front() else {
                 break;
             };
-            let domain_ready = domain_map
+            let domain_ready = cs
+                .domain_state
                 .get(&task.domain)
                 .map(|st| {
                     let lease_free = st
@@ -876,33 +879,30 @@ impl AutonomousCrawler {
                 })
                 .unwrap_or(true);
             if task.due_at <= now_unix && domain_ready {
-                // Reserve this domain immediately under the lock so concurrent workers pick
-                // different domains and strictly respect per-domain politeness!
-                let st = domain_map.entry(task.domain.clone()).or_default();
+                // Reserve this domain immediately under the single state lock so concurrent
+                // workers pick different domains without any lock-order inversion!
+                let st = cs.domain_state.entry(task.domain.clone()).or_default();
                 st.next_allowed_at =
                     now_unix.saturating_add(self.cfg.default_politeness_delay_secs);
-                self.in_frontier
-                    .lock()
-                    .expect("frontier seen lock")
-                    .remove(&task.url);
-                let mut dom_counts = self.domain_queued_counts.lock().expect("domain counts lock");
-                if let Some(c) = dom_counts.get_mut(&task.domain) {
+                cs.in_frontier.remove(&task.url);
+                if let Some(c) = cs.domain_queued_counts.get_mut(&task.domain) {
                     *c = c.saturating_sub(1);
                 }
                 return PopResult::Ready(task);
             }
-            q.push_back(task);
+            cs.frontier.push_back(task);
         }
         PopResult::WaitingForPoliteness
     }
 
     fn requeue_task(&self, task: FrontierTask) {
-        let mut seen = self.in_frontier.lock().expect("frontier seen lock");
-        let mut q = self.frontier.lock().expect("frontier queue lock");
-        if q.len() < self.cfg.max_frontier_urls && seen.insert(task.url.clone()) {
-            let mut dom_counts = self.domain_queued_counts.lock().expect("domain counts lock");
-            *dom_counts.entry(task.domain.clone()).or_insert(0) += 1;
-            q.push_back(task);
+        let mut cs = self.state.lock().expect("crawler state lock");
+        if cs.frontier.len() < self.cfg.max_frontier_urls && cs.in_frontier.insert(task.url.clone())
+        {
+            *cs.domain_queued_counts
+                .entry(task.domain.clone())
+                .or_insert(0) += 1;
+            cs.frontier.push_back(task);
         }
     }
 
@@ -944,4 +944,33 @@ enum PopResult {
     Ready(FrontierTask),
     WaitingForPoliteness,
     Empty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_enqueue_and_pop_never_deadlocks() {
+        let mut cfg = CrawlerConfig::default();
+        cfg.enabled = true;
+        cfg.default_politeness_delay_secs = 0;
+        let crawler = AutonomousCrawler::new(cfg, "node_test".into());
+
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let c = crawler.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..500usize {
+                    let url = format!("https://d{}.example/page-{i}", (t * 500 + i) % 40);
+                    c.enqueue_url(&url, RevisitPolicy::General);
+                    let _ = c.pop_next_ready_task(now_unix_secs());
+                    let _ = c.stats();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread must not panic or deadlock");
+        }
+    }
 }
