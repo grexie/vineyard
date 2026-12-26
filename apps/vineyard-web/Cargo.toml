@@ -3,7 +3,7 @@ name = "vineyard-web"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Solid WASI Preview 2 frontend for vineyard.grexie.com with Passkey sign-in and self-hosted vineyardd linking"
+description = "Solid WASI Preview 2 frontend & Passkey account backend for vineyard.grexie.com"
 
 [workspace]
 
@@ -11,8 +11,13 @@ description = "Solid WASI Preview 2 frontend for vineyard.grexie.com with Passke
 crate-type = ["cdylib"]
 
 [dependencies]
+base64 = "0.22"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 wasi = "0.14"
+wit-bindgen = "0.42"
 
 [profile.release]
 opt-level = "z"
