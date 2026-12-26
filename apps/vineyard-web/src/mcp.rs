@@ -775,10 +775,11 @@ pub fn handle_mcp_search_ws_connect(
             "response": {
                 "query": ticket.query,
                 "privacy_class": privacy_class,
-                "used_dht": is_public,
-                "used_provider": Value::Null,
+                "used_vineyard": is_public,
+                "used_provider": if is_public { json!("Vineyard") } else { Value::Null },
                 "used_providers": [],
-                "dht_candidate_count": total,
+                "sources": if is_public { json!(["Vineyard"]) } else { json!([]) },
+                "vineyard_candidate_count": total,
                 "published_count": 0,
                 "results": results,
             }

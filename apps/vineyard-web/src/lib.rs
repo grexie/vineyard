@@ -1607,7 +1607,7 @@ pub(crate) fn search_hosted_dht(query: &str) -> Vec<Value> {
                 "verified_live": true,
                 "hash_matched": true,
                 "attestation_count": 1,
-                "published_to_dht": false,
+                "published_to_vineyard": false,
                 "indexed_at": doc.indexed_at,
                 "scores": {
                     "relevance": rel,
@@ -1630,7 +1630,7 @@ fn normalize_single_result_source(val: &mut Value) {
     };
     let is_dht_via = matches!(
         obj.get("discovered_via").and_then(|v| v.as_str()),
-        Some("dht_keyword" | "dht_semantic")
+        Some("dht_keyword" | "dht_semantic" | "dht")
     );
     if is_dht_via {
         obj.insert("discovered_via".into(), Value::String("Vineyard".into()));
@@ -1642,6 +1642,13 @@ fn normalize_single_result_source(val: &mut Value) {
         .unwrap_or(false);
     if !has_provider && is_dht_via {
         obj.insert("provider_name".into(), Value::String("Vineyard".into()));
+    } else if let Some(p) = obj.get("provider_name").and_then(|v| v.as_str()) {
+        if p.eq_ignore_ascii_case("dht") || p.eq_ignore_ascii_case("direct-crawl") {
+            obj.insert("provider_name".into(), Value::String("Vineyard".into()));
+        }
+    }
+    if let Some(pub_val) = obj.remove("published_to_dht") {
+        obj.insert("published_to_vineyard".into(), pub_val);
     }
 }
 
@@ -1649,13 +1656,40 @@ fn normalize_result_sources_in_frame(frame: &mut Value) {
     if let Some(res) = frame.get_mut("result") {
         normalize_single_result_source(res);
     }
-    if let Some(arr) = frame
-        .get_mut("response")
-        .and_then(|r| r.get_mut("results"))
-        .and_then(|r| r.as_array_mut())
-    {
-        for item in arr {
-            normalize_single_result_source(item);
+    if let Some(top) = frame.as_object_mut() {
+        if let Some(stats) = top.remove("dht_stats") {
+            top.insert("vineyard_stats".into(), stats);
+        }
+    }
+    if let Some(resp) = frame.get_mut("response").and_then(|r| r.as_object_mut()) {
+        let used_vineyard = resp
+            .remove("used_dht")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        resp.insert("used_vineyard".into(), Value::Bool(used_vineyard));
+        if let Some(c) = resp.remove("dht_candidate_count") {
+            resp.insert("vineyard_candidate_count".into(), c);
+        }
+        // Build clean combined `sources` list (reporting "Vineyard" instead of "DHT")
+        let mut sources: Vec<Value> = Vec::new();
+        if used_vineyard {
+            sources.push(Value::String("Vineyard".into()));
+        }
+        if let Some(provs) = resp.get("used_providers").and_then(|v| v.as_array()) {
+            for p in provs {
+                if let Some(s) = p.as_str() {
+                    if !s.eq_ignore_ascii_case("vineyard") && !s.eq_ignore_ascii_case("dht") {
+                        sources.push(Value::String(s.to_string()));
+                    }
+                }
+            }
+        }
+        resp.insert("sources".into(), Value::Array(sources));
+
+        if let Some(arr) = resp.get_mut("results").and_then(|r| r.as_array_mut()) {
+            for item in arr {
+                normalize_single_result_source(item);
+            }
         }
     }
 }

@@ -760,8 +760,8 @@ async function executeSearch(query) {
           streamedCount += 1;
         }
       }
-      if (completion.dht_stats) {
-        node.dhtStats = completion.dht_stats;
+      if (completion.vineyard_stats || completion.dht_stats) {
+        node.dhtStats = completion.vineyard_stats || completion.dht_stats;
       }
       const secs = ((performance.now() - startedMs) / 1000).toFixed(2);
       if (finalResponse.used_provider === "direct-crawl") {
@@ -869,7 +869,7 @@ function appendResultItem(r) {
     <p class="result-excerpt">${escapeHtml(r.excerpt || "")}</p>
     <div class="result-footer">
       ${r.verified_live ? `<span class="verified-mark">✓ Verified</span>` : ""}
-      ${r.published_to_dht ? `<span class="verified-mark">· Indexed in Vineyard</span>` : ""}
+      ${(r.published_to_vineyard ?? r.published_to_dht) ? `<span class="verified-mark">· Indexed in Vineyard</span>` : ""}
       ${r.body_text ? `<details class="inline-details"><summary>Page text</summary><div class="body-preview-text">${escapeHtml(r.body_text)}</div></details>` : ""}
       <details class="inline-details">
         <summary>Trust details</summary>
@@ -880,7 +880,7 @@ function appendResultItem(r) {
           <span>Freshness <strong>${pct(r.scores?.freshness)}</strong></span>
           <span>Spam <strong>${pct(r.scores?.spam)}</strong></span>
           <span>Injection <strong>${pct(r.scores?.injection)}</strong></span>
-          ${r.published_to_dht ? `<span><strong>Indexed in Vineyard</strong></span>` : ""}
+          ${(r.published_to_vineyard ?? r.published_to_dht) ? `<span><strong>Indexed in Vineyard</strong></span>` : ""}
         </div>
       </details>
     </div>
