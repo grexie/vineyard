@@ -249,7 +249,14 @@
           </form>
           <div class="code-box" style="margin-top:0.75rem;">
             <div class="code-head">
-              <span>Install <code>vineyardd</code> (macOS / Linux — arm64 &amp; amd64)</span>
+              <span>Install <code>vineyardd</code> via Homebrew (macOS / Linux)</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-brew-out">Copy</button>
+            </div>
+            <pre>brew install grexie/tap/vineyardd</pre>
+          </div>
+          <div class="code-box" style="margin-top:0.5rem;">
+            <div class="code-head">
+              <span>Or install via script (macOS / Linux — arm64 &amp; amd64)</span>
               <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-install-sh-out">Copy</button>
             </div>
             <pre>curl -fsSL https://vineyard.grexie.com/install.sh | sh</pre>
@@ -266,7 +273,14 @@
           </div>
           <div class="code-box" style="margin-top:0.75rem;">
             <div class="code-head">
-              <span>1. Install <code>vineyardd</code> (macOS / Linux arm64 &amp; amd64)</span>
+              <span>1. Install <code>vineyardd</code> via Homebrew (macOS / Linux)</span>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-brew">Copy</button>
+            </div>
+            <pre id="install-brew-cmd">brew install grexie/tap/vineyardd</pre>
+          </div>
+          <div class="code-box" style="margin-top:0.5rem;">
+            <div class="code-head">
+              <span>Or shell script (macOS / Linux arm64 &amp; amd64)</span>
               <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-install-sh">Copy</button>
             </div>
             <pre id="install-sh-cmd">curl -fsSL https://vineyard.grexie.com/install.sh | sh</pre>
@@ -375,6 +389,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=12"></script>
+  <script src="/app.js?v=13"></script>
 </body>
 </html>

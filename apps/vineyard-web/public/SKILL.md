@@ -37,7 +37,10 @@ Connecting an AI agent or MCP client to `https://vineyard.grexie.com/mcp` **requ
   1. Open [https://vineyard.grexie.com](https://vineyard.grexie.com) and click **Sign in** with your WebAuthn Passkey.
   2. *(Recommended)* Install `vineyardd` and connect it outbound with your Passkey public key:
    ```bash
-   # macOS / Linux (arm64 & amd64)
+   # Homebrew (macOS / Linux — recommended)
+   brew install grexie/tap/vineyardd
+
+   # Shell script (macOS / Linux arm64 & amd64)
    curl -fsSL https://vineyard.grexie.com/install.sh | sh
 
    # Windows PowerShell (amd64 & arm64)

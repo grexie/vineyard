@@ -1141,6 +1141,12 @@ async function init() {
     }
   });
 
+  $("btn-copy-brew")?.addEventListener("click", () => {
+    copyTextWithFeedback("brew install grexie/tap/vineyardd", $("btn-copy-brew"));
+  });
+  $("btn-copy-brew-out")?.addEventListener("click", () => {
+    copyTextWithFeedback("brew install grexie/tap/vineyardd", $("btn-copy-brew-out"));
+  });
   $("btn-copy-install-sh")?.addEventListener("click", () => {
     copyTextWithFeedback(
       `curl -fsSL ${window.location.origin}/install.sh | sh`,
