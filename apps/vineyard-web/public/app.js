@@ -612,7 +612,7 @@ async function authenticateSelfHostedNode(node) {
 function populateProviders(providers) {
   const sel = $("provider-select");
   const prev = sel.value;
-  sel.innerHTML = `<option value="">Auto fallback</option>`;
+  sel.innerHTML = `<option value="">Default (DHT + local)</option>`;
   for (const p of providers || []) {
     const opt = document.createElement("option");
     opt.value = p.name;

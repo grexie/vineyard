@@ -36,7 +36,7 @@ async fn solid_wasip2_sandbox_extracts_html_and_detects_noindex_and_private_head
         final_url: "https://private.example/account".into(),
         http_status: 200,
         content_type: "text/html".into(),
-        robots_header: String::new(),
+        robots_header: "noindex, noarchive".into(),
         cache_control: "private, no-store".into(),
         body: b"<html><head><title>Account</title></head><body>Secret balance</body></html>"
             .to_vec(),
@@ -62,7 +62,7 @@ async fn solid_wasip2_sandbox_extracts_html_and_detects_noindex_and_private_head
     assert!(report.document.content_hash.starts_with("sha256:"));
     assert!(report.document.terms.iter().any(|t| t == "sandboxing"));
 
-    // 2. Cache-Control: private / no-store marks page noindex
+    // 2. X-Robots-Tag: noindex marks page noindex
     let private_report = verifier
         .fetch_and_verify("https://private.example/account")
         .await

@@ -163,16 +163,12 @@ fn extract(input: ExtractorInput) -> ExtractorOutput {
     }
 }
 
-fn header_disallows_indexing(robots_header: &str, cache_control: &str) -> bool {
+fn header_disallows_indexing(robots_header: &str, _cache_control: &str) -> bool {
+    // Only explicit robot/AI indexing opt-out headers disallow indexing.
+    // Unauthenticated HTTP 200 public web apps (e.g. Solid Hosted / SSR sites) routinely send
+    // `Cache-Control: private, no-store` solely to disable HTTP proxy caching of dynamic HTML.
     let r = robots_header.to_ascii_lowercase();
-    if r.contains("noindex") || r.contains("noai") || r.contains("none") {
-        return true;
-    }
-    let cc = cache_control.to_ascii_lowercase();
-    if cc.contains("private") || cc.contains("no-store") {
-        return true;
-    }
-    false
+    r.contains("noindex") || r.contains("noai") || r.contains("none")
 }
 
 fn extract_tag_inner(raw: &str, lower: &str, tag: &str) -> Option<String> {
@@ -269,6 +265,13 @@ fn scan_meta_and_links(
                                 let prio = if is_icon
                                     && (typ.contains("svg")
                                         || h_trimmed.to_ascii_lowercase().contains(".svg"))
+                                {
+                                    4
+                                } else if is_icon
+                                    && (typ.contains("png")
+                                        || typ.contains("webp")
+                                        || h_trimmed.to_ascii_lowercase().contains(".png")
+                                        || h_trimmed.to_ascii_lowercase().contains(".webp"))
                                 {
                                     3
                                 } else if is_icon {

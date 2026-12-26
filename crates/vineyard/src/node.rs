@@ -141,8 +141,9 @@ fn is_crawlable_page_url(url: &Url) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
-    /// Automatically classify query privacy: public queries search the Vineyard DHT with
-    /// local provider fallback; sensitive/local queries never touch the DHT or publish.
+    /// Default mode: searches BOTH the Vineyard DHT and locally configured search provider(s)
+    /// for public queries, merging and ranking all Solid-verified results (sensitive/local queries
+    /// bypass the DHT and never publish).
     #[default]
     Auto,
     /// Query Vineyard DHT only (zero commercial provider API calls).
@@ -988,7 +989,7 @@ impl VineyardNode {
             .publish_discoveries
             .unwrap_or(policy_snapshot.allow_dht_publish)
             && privacy_report.class.allows_dht_publish();
-        let min_quality = options
+        let _min_quality = options
             .min_quality_threshold
             .unwrap_or(self.cfg.min_dht_quality_threshold);
 
@@ -1132,25 +1133,16 @@ impl VineyardNode {
             }
         }
 
-        // --- Phase 2: Quality/coverage-based fallback to user's pluggable local SearchProvider ---
-        let best_dht_score = verified_results
-            .iter()
-            .map(|r| r.scores.composite)
-            .fold(0.0f64, f64::max);
-
-        let needs_fallback = match options.mode {
+        // --- Phase 2: Query user's pluggable local SearchProvider(s) and merge with DHT results ---
+        let use_providers = match options.mode {
             SearchMode::DhtOnly => false,
             SearchMode::ProviderOnly => true,
-            SearchMode::Auto => {
-                !use_dht
-                    || verified_results.len() < self.cfg.min_verified_dht_results
-                    || best_dht_score < min_quality
-            }
+            SearchMode::Auto => true,
         };
 
         let mut used_provider: Option<String> = None;
 
-        if needs_fallback {
+        if use_providers {
             let provider_res = {
                 let provider_fut = {
                     let reg = self.providers.read().expect("providers lock");

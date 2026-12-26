@@ -82,8 +82,10 @@ main() {
 
   tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
   mkdir -p "${INSTALL_DIR}"
-  mv "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-  chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+  # Atomic same-filesystem replace avoids macOS Apple Silicon code-signature vnode invalidation
+  cp "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/.${BIN_NAME}.tmp"
+  chmod +x "${INSTALL_DIR}/.${BIN_NAME}.tmp"
+  mv -f "${INSTALL_DIR}/.${BIN_NAME}.tmp" "${INSTALL_DIR}/${BIN_NAME}"
 
   say ""
   say "Installed ${BIN_NAME} to ${INSTALL_DIR}/${BIN_NAME}"
