@@ -1,0 +1,143 @@
+package solid:vineyard@0.1.0;
+
+interface search {
+    /// Query routing privacy mode.
+    enum search-mode {
+        /// Automatically classify query privacy: public queries use Vineyard DHT
+        /// with local provider fallback; sensitive queries stay provider-only / never publish.
+        auto,
+        /// Query Vineyard DHT only (no external commercial search provider calls).
+        dht-only,
+        /// Query locally configured search provider(s) only without sending lookup keys to the DHT.
+        provider-only,
+    }
+
+    /// Source that discovered a candidate before local Solid verification.
+    enum discovery-source {
+        dht-keyword,
+        dht-semantic,
+        local-provider,
+    }
+
+    /// Multi-dimensional local verification & Firewater-compatible scores (all in [0.0, 1.0]).
+    record candidate-scores {
+        /// Does the verified document answer the query?
+        relevance: f64,
+        /// Does the live retrieved content match the signed DHT record?
+        authenticity: f64,
+        /// Is the document sufficiently recent?
+        freshness: f64,
+        /// Source credibility & independent attestation diversity.
+        authority: f64,
+        /// Probability of search spam / SEO manipulation (lower is better).
+        spam: f64,
+        /// Probability of prompt injection targeting AI agents (lower is better).
+        injection: f64,
+        /// Independent multi-source corroboration score.
+        corroboration: f64,
+        /// Final combined local ranking score.
+        composite: f64,
+    }
+
+    /// Signed compact document index record stored in the Vineyard DHT.
+    record document-record {
+        version: u32,
+        url: string,
+        content-hash: string,
+        title: string,
+        language: string,
+        indexed-at: u64,
+        expires-at: u64,
+        terms: list<string>,
+        embedding-ref: option<string>,
+        publisher: string,
+        signature: string,
+    }
+
+    /// A locally fetched, Solid-sandbox-verified, and scored search result.
+    record verified-result {
+        url: string,
+        final-url: string,
+        title: string,
+        excerpt: string,
+        content-hash: string,
+        language: string,
+        discovered-via: discovery-source,
+        provider-name: option<string>,
+        verified-live: bool,
+        hash-matched: bool,
+        attestation-count: u32,
+        published-to-dht: bool,
+        scores: candidate-scores,
+    }
+
+    /// Per-query execution options.
+    record search-options {
+        mode: search-mode,
+        limit: u32,
+        /// Optional explicit provider name (e.g. "tavily", "brave", "searxng").
+        provider: option<string>,
+        /// Override whether verified public provider discoveries are published to the DHT.
+        publish-discoveries: option<bool>,
+        /// Minimum acceptable composite score before triggering local provider fallback.
+        min-quality-threshold: option<f64>,
+    }
+
+    /// Complete response returned to `pinotd` / `pinot.grexie.com`.
+    record search-response {
+        query: string,
+        privacy-class: string,
+        used-dht: bool,
+        used-provider: option<string>,
+        dht-candidate-count: u32,
+        published-count: u32,
+        results: list<verified-result>,
+    }
+
+    /// Information about a locally configured pluggable search provider.
+    record provider-info {
+        name: string,
+        kind: string,
+        configured: bool,
+        supports-seeding: bool,
+    }
+
+    /// Runtime statistics for the local Vineyard DHT node.
+    record dht-stats {
+        node-id: string,
+        known-peers: u32,
+        stored-documents: u32,
+        stored-keyword-keys: u32,
+        stored-semantic-keys: u32,
+        stored-attestations: u32,
+        stored-tombstones: u32,
+    }
+
+    /// Execute a locally verified Vineyard search (never caches individual search results locally).
+    search: func(query: string, options: search-options) -> result<search-response, string>;
+
+    /// Fetch and verify a single public URL inside the Solid WASI sandbox.
+    verify-url: func(url: string, expected-content-hash: option<string>) -> result<verified-result, string>;
+
+    /// Independently fetch, verify, sign, and publish a public URL to the Vineyard DHT.
+    publish-url: func(url: string) -> result<document-record, string>;
+
+    /// List locally configured pluggable search providers (credentials are never returned).
+    list-providers: func() -> list<provider-info>;
+
+    /// Return current Vineyard DHT routing and storage counters.
+    dht-stats: func() -> dht-stats;
+
+    /// Add a domain to the local user blocklist (filtered out before serving).
+    add-blocklist-domain: func(domain: string) -> result<_, string>;
+
+    /// Remove a domain from the local user blocklist.
+    remove-blocklist-domain: func(domain: string) -> result<_, string>;
+
+    /// Publish a signed deletion tombstone for a URL to the local policy and DHT.
+    submit-deletion: func(url: string) -> result<_, string>;
+}
+
+world vineyard-host {
+    import search;
+}

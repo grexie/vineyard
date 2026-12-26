@@ -1,0 +1,45 @@
+[package]
+name = "vineyard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Solid-backed decentralised P2P search index library, pinotd client, and vineyardd daemon"
+
+[lib]
+name = "vineyard"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "vineyardd"
+path = "src/bin/vineyardd.rs"
+
+[features]
+default = []
+native-plugin = ["dep:solid-native-abi"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+solid-core.workspace = true
+solid-native-abi = { workspace = true, optional = true }
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+vineyard-core.workspace = true
+vineyard-dht.workspace = true
+vineyard-providers.workspace = true
+webpki-roots.workspace = true

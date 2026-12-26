@@ -1,0 +1,21 @@
+[package]
+name = "vineyard-extractor-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Solid WASI Preview 2 (wasip2) sandboxed untrusted HTML/text verifier and extractor for Vineyard"
+
+[workspace]
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
